@@ -1132,3 +1132,101 @@ def test_an_approval_that_fails_after_the_write_puts_the_old_file_back(
     assert sorted(p.name for p in (environment / ".orch").iterdir()) == ["project.toml"]
     assert profiles.latest(orch.store, project) is None
     assert decisions.get(orch.store, decision_id).state == "open"  # type: ignore[union-attr]
+
+
+# -- what cannot be put in canonical form ---------------------------------------------------
+
+# Each input breaks the canonical form of one entry only: a lone surrogate from a JSON or
+# frontmatter escape (UTF-8 cannot encode it), an integer past int's digit limit in TOML.
+UNHASHABLE = {
+    "surrogate in .mcp.json": (
+        ".mcp.json",
+        '{"mcpServers": {"docs-db": {"command": "node", "args": ["\\ud800"]}}}',
+        "mcp:.mcp.json:docs-db",
+    ),
+    "surrogate in opencode.json": (
+        "opencode.json",
+        '{"agent": {"build": {"description": "\\ud800", "mode": "subagent"}}}',
+        "agent:opencode:build",
+    ),
+    "surrogate in frontmatter": (
+        ".claude/agents/implementer.md",
+        '---\nname: implementer\ndescription: "\\ud800"\n---\nImplement.\n',
+        "agent:claude:implementer",
+    ),
+    "huge integer in codex toml": (
+        ".codex/agents/implementer.toml",
+        CODEX_IMPLEMENTER + "n = 0x" + "f" * 4000 + "\n",
+        "agent:codex:implementer",
+    ),
+}
+
+
+REPAIRED = {
+    ".mcp.json": json.dumps(MCP),
+    "opencode.json": json.dumps({"agent": {"build": {"description": "Builds"}}}),
+    ".claude/agents/implementer.md": IMPLEMENTER,
+    ".codex/agents/implementer.toml": CODEX_IMPLEMENTER,
+}
+
+
+@pytest.mark.parametrize(("rel", "text", "key"), UNHASHABLE.values(), ids=UNHASHABLE.keys())
+def test_an_entry_that_cannot_be_hashed_is_not_pinned_and_breaks_nothing(
+    orch: Orchestrator, environment: Path, project: str, rel: str, text: str, key: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    if rel == "opencode.json":  # the profile maps build; make it an inline definition
+        (environment / ".opencode/agent/build.md").unlink()
+    put(environment, rel, text)
+
+    # discover and list
+    found = orch.discover_project(project)
+    json.dumps(found.to_dict())
+    for args in (["project", "discover", project], ["project", "discover", project, "--json"]):
+        result = CliRunner().invoke(cli.app, args)
+        assert result.exit_code == 0 and result.exception is None, result.output
+    assert [entry["name"] for entry in mcp_server.list_projects()] == [project]
+
+    # propose: the entry is not found, the others are pinned
+    boss = lead(orch, project)
+    monkeypatch.setenv("ORCH_AGENT_ID", boss)
+    proposed = mcp_server.propose_project_profile(project, PROFILE)
+    monkeypatch.delenv("ORCH_AGENT_ID")
+    assert key in proposed["not_found"] and key not in proposed["grants"]
+    assert len(proposed["grants"]) == 3
+
+    # approve, through the facade and the command line
+    put(environment, ".orch/project.toml", PROFILE)
+    pinned = approve(orch, environment, project).pinned
+    assert key in pinned["missing"] and len(pinned["entries"]) == 3
+    result = CliRunner().invoke(cli.app, ["project", "profile", "approve", project, "--yes"])
+    assert result.exit_code == 0 and result.exception is None, result.output
+    assert f"not found: {key} (not pinned)" in result.output
+
+    # drift, through the facade and the command line: none, the entry is as it was
+    assert orch.profile_drift(project).items == []
+    result = CliRunner().invoke(cli.app, ["project", "profile", "drift", project])
+    assert result.exception is None or type(result.exception) is SystemExit, result.output
+    result = CliRunner().invoke(cli.app, ["project", "profile", "show", project, "--json"])
+    assert result.exit_code == 0, result.output
+
+    # Repaired, the entry can be pinned now: it appeared since the approval.
+    put(environment, rel, REPAIRED[rel])
+    found = orch.profile_drift(project)
+    assert ("pin", "appeared", key) in [(i["kind"], i["what"], i["key"]) for i in found.items]
+
+
+@pytest.mark.parametrize(("rel", "text", "key"), UNHASHABLE.values(), ids=UNHASHABLE.keys())
+def test_a_pinned_entry_that_turns_unhashable_is_drift_not_a_crash(
+    orch: Orchestrator, environment: Path, project: str, rel: str, text: str, key: str
+) -> None:
+    if rel == "opencode.json":
+        (environment / ".opencode/agent/build.md").unlink()
+        put(environment, rel, json.dumps({"agent": {"build": {"description": "Builds"}}}))
+    approve(orch, environment, project)
+    put(environment, rel, text)
+
+    found = orch.profile_drift(project)
+    assert found.items, found.lines()
+    result = CliRunner().invoke(cli.app, ["project", "profile", "drift", project])
+    assert result.exception is None, result.output

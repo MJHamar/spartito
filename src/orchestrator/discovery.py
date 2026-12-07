@@ -213,13 +213,16 @@ def _pin_entry(root: Path, path: str, table: str, name: str) -> dict[str, Any] |
     entries = data.get(table) if isinstance(data, dict) else None
     if not isinstance(entries, dict) or name not in entries:
         return None
-    stat = scan.file_stat(root, path)
     entry = entries[name]
+    form = profiles.canonical_entry(entry)
+    if form is None:  # an entry with no canonical form is skipped like an unreadable one
+        return None
+    stat = scan.file_stat(root, path)
     return {
         "path": path,
         "table": table,
         "entry": name,
-        "sha256": sha(profiles.canonical(entry)),
+        "sha256": sha(form),
         "content": entry,
         "stat": list(stat) if stat else None,
     }
@@ -234,8 +237,10 @@ def _pin(root: Path, item: scan.Item) -> dict[str, Any] | None:
 def pins(profile: dict[str, Any], project_path: str | Path) -> dict[str, Any]:
     """The pins of a profile in a main checkout: `entries` (key -> pin) for each MCP server
     it names (`mcp:<file>:<name>`) and each agent definition its roles map
-    (`agent:<provider>:<name>`); `missing`: the keys of those not found (an MCP server in no
-    file, a definition the provider does not have); `inventory`: the ids of the watched
+    (`agent:<provider>:<name>`); `missing`: the keys of those not found or not pinned (an
+    MCP server in no file, `mcp:<name>`, or an entry of one that cannot be read or put in
+    canonical form, `mcp:<file>:<name>`; a definition the provider does not have, or cannot
+    be read or put in canonical form); `inventory`: the ids of the watched
     items found now."""
     root = Path(project_path)
     inventory = _items(root)
@@ -248,6 +253,8 @@ def pins(profile: dict[str, Any], project_path: str | Path) -> dict[str, Any]:
             pin = _pin(root, item)
             if pin is not None:
                 entries[f"mcp:{item.path}:{name}"] = {**pin, "provider": item.provider}
+            else:  # unreadable, or no canonical form: this entry is not pinned
+                missing.append(f"mcp:{item.path}:{name}")
         if not found:
             missing.append(f"mcp:{name}")
     for slot, mapping in (profile.get("roles") or {}).items():
@@ -370,14 +377,22 @@ def _check_pins(
     for key in pinned.get("missing") or []:
         kind, _, rest = key.partition(":")
         if kind == "mcp":
-            hit = any(i.kind == scan.MCP_SERVER and i.name == rest for i in inventory.items)
+            path, _, name = rest.rpartition(":")
+            hits = [
+                i
+                for i in inventory.items
+                if i.kind == scan.MCP_SERVER and i.name == name and (not path or i.path == path)
+            ]
         else:
             provider, _, name = rest.partition(":")
-            hit = any(
-                i.kind == scan.AGENT and i.provider == provider and i.name == name
+            hits = [
+                i
                 for i in inventory.items
-            )
-        if hit:
+                if i.kind == scan.AGENT and i.provider == provider and i.name == name
+            ]
+        # Only one that can be pinned now: one still unreadable or without a canonical form
+        # is as it was at approval.
+        if any(_pin(root, item) is not None for item in hits):
             report.add("pin", "appeared", key, "not found when approved; not pinned")
     if "inventory" in pinned:
         known = set(pinned["inventory"])

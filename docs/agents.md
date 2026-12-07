@@ -245,7 +245,9 @@ spartito decide 12 2          # option 2
 spartito decide 12 "Use Postgres"
 ```
 
-The answer reaches the agent as an ordinary message from you (`Decision #12 — <question>` and
+Answering the decision of a profile proposal approves or rejects the profile, so `decide`
+refuses it in an agent's turn and in a `spartito chat` session; other decisions it answers
+from anywhere. The answer reaches the agent as an ordinary message from you (`Decision #12 — <question>` and
 `Answer: <answer>`) and closes the decision; a closed decision takes no further answer. The
 message restores an archived agent; if the agent was deleted, the decision closes without an
 answer, with a note. Removing a project deletes all of its decisions, open and closed. A

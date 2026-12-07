@@ -638,6 +638,43 @@ def test_a_branch_must_be_new_valid_and_not_spartitos(
         orch.create_agent(project, branch=branch)
 
 
+@pytest.mark.parametrize(
+    ("branch", "why"),
+    [
+        ("refs/heads/x", r"not a ref \(refs/\.\.\.\)"),
+        ("REFS/heads/x", r"not a ref \(refs/\.\.\.\)"),
+        ("origin/main", "starts with the remote 'origin'"),
+        ("Origin/feature-new", "starts with the remote 'origin'"),
+        ("origin", "starts with the remote 'origin'"),
+        ("v1.0", r"is ambiguous with an existing tag \(refs/tags/v1\.0\)"),
+        ("mirror/main", r"existing remote-tracking branch \(refs/remotes/mirror/main\)"),
+    ],
+)
+def test_a_branch_shadows_no_ref_tag_or_remote(
+    orch: Orchestrator, repo: Path, project: str, branch: str, why: str
+) -> None:
+    subprocess.run(["git", "tag", "v1.0"], cwd=repo, check=True)
+    subprocess.run(["git", "remote", "add", "origin", str(repo)], cwd=repo, check=True)
+    # A remote-tracking ref whose remote is no longer configured.
+    subprocess.run(["git", "update-ref", "refs/remotes/mirror/main", "HEAD"], cwd=repo, check=True)
+    with pytest.raises(OrchestratorError, match=why):
+        orch.create_agent(project, branch=branch)
+    assert orch.create_agent(project, branch="feature/origin-main").branch == "feature/origin-main"
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "HEAD", "head", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD",
+        "REVERT_HEAD", "BISECT_HEAD", "AUTO_MERGE", "auto_merge", "stash", "Stash",
+        "REBASE_HEAD", "my_head",
+    ],
+)  # fmt: skip
+def test_a_branch_is_none_of_gits_own_refs(orch: Orchestrator, project: str, branch: str) -> None:
+    with pytest.raises(OrchestratorError, match="git uses that name for a ref of its own"):
+        orch.create_agent(project, branch=branch)
+
+
 def test_a_branch_needs_an_own_worktree_and_is_one_agents(orch: Orchestrator, project: str) -> None:
     with pytest.raises(OrchestratorError, match="needs a worktree"):
         orch.create_agent(project, branch="feature/a", worktree=False)

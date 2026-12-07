@@ -129,8 +129,20 @@ spartito project profile drift NAME [--json]
     everything.
   - `profile lint NAME` checks the file: TOML syntax, types, values, known source kinds,
     relative paths inside the repository. Date and time values are refused. Keys this
-    version does not know are reported, not refused. It exits with 1 on errors.
-  - `profile approve NAME` shows what it approves and asks first (`--yes` skips it). It keeps
+    version does not know are reported, not refused. Control and invisible characters are
+    refused in every key and value, naming the key and the code point: C0 and C1 controls,
+    DEL, format characters (zero-width, bidi controls, tags), private use, unassigned code
+    points, lone surrogates, line separators, and invisible characters of other categories
+    (variation selectors, invisible operators, the combining grapheme joiner, Hangul
+    fillers, the blank Braille pattern and the like); only `summary` and a source's `select`
+    may hold a tab or a line break. It exits with 1 on errors.
+  - `profile approve NAME` shows what it approves, every MCP server entry and agent definition
+    it grants in full, and asks first (`--yes` skips the question, not the display). It
+    approves exactly what it showed: when the file or a grant changed since, it refuses
+    ("changed since it was shown: show it again"). A granted agent definition with control
+    or invisible characters is shown with each written as `⟨U+XXXX⟩` and a warning, and is
+    refused (naming the file, the line and the code point), as is a proposal that grants it;
+    MCP server entries are shown as JSON, whose escapes show such characters. It keeps
     a copy, the hash of the profile's canonical form (formatting and comments do not count),
     and the keys this version knows, and **pins** the hash and content of each MCP server the
     profile names and each agent definition its roles map (an entry or definition not found
@@ -138,6 +150,8 @@ spartito project profile drift NAME [--json]
     putting back an older approved text does not revive that one. Approving the same file
     again takes the pins anew.
   - `profile revoke NAME` drops the approval without approving another.
+  - `approve` and `revoke` are the owner's alone: refused in an agent's turn and in a
+    `spartito chat` session, as is `spartito decide` on a profile proposal's decision.
   - `profile drift NAME` reports how the project differs from its approval: the file changed,
     gone or invalid; a pinned MCP server entry or agent definition changed or vanished, or one
     not found at approval that exists now; agent definitions, skills, commands or MCP servers
@@ -346,6 +360,11 @@ spartito send AGENT MESSAGE [--after AGENT_OR_RUN ...]
   `--branch` creates the agent's worktree on that new branch instead of `orch/<agent-id>`
   (for the project's naming convention); it must be a valid branch name that does not exist
   yet, is not under `orch/` and is no other agent's; all three compared without letter case.
+  It must not collide with another ref: no name starting with `refs/` or with a configured
+  remote's name (`origin/main`), none of an existing remote-tracking branch (the branch
+  would shadow it, as git resolves `refs/heads/` first) or tag (ambiguous: git resolves
+  `refs/tags/` first), and none of git's own names (`HEAD`, `FETCH_HEAD`, `ORIG_HEAD`,
+  `MERGE_HEAD`, `AUTO_MERGE`, `stash`, any name ending in `_HEAD`), all without letter case.
   A role the project's approved profile maps runs the project's own agent definition
   ([configuration.md](configuration.md#project-bound-roles)); when it cannot on the agent's
   provider, `spawn` prints a `note: …` line saying what applies instead.
@@ -482,7 +501,8 @@ spartito decide DECISION_ID ANSWER
 States: `idea`, `ready`, `in_progress`, `done`. `spartito board` without `-p` lists every
 project's board. In `board edit`, `""` clears `--agent` or `--branch`. `board rm` deletes an
 item for good, with its history and decision links, after a question (`--yes` skips it).
-`decide` takes an option number or free text. `board dispatch` prints a `note: …` line when it
+`decide` takes an option number or free text; on a profile proposal's decision it is the
+owner's alone, refused in an agent's turn and in a `spartito chat` session. `board dispatch` prints a `note: …` line when it
 created a project's lead on a fallback provider
 ([providers.md](providers.md#how-a-provider-is-chosen)). `--live`, `show`, `link` and
 dispatching named items:

@@ -94,13 +94,24 @@ def slug(text: str) -> str:
 
 
 RESERVED_PREFIX = "orch/"
+# Names git gives refs of its own (compared without case; any name ending in _HEAD too).
+SPECIAL_REFS = frozenset(
+    name.casefold()
+    for name in (
+        "HEAD", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
+        "BISECT_HEAD", "AUTO_MERGE", "stash",
+    )
+)  # fmt: skip
 
 
 def check_branch(orch: Facade, project: Project, branch: str) -> None:
     """A branch an agent's worktree may be created on: a valid, new branch name, not under
-    `orch/` (Spartito's own) and not another agent's. Compared without case, as on a
-    case-insensitive filesystem `ORCH/x` is a file under refs/heads/orch/ and `Feature/a`
-    the ref of `feature/a`. Raises OrchestratorError."""
+    `orch/` (Spartito's own) and not another agent's; not a ref (`refs/...`), not the name of
+    a remote-tracking branch (which it would shadow: git resolves refs/heads/ first) or a tag
+    (ambiguous: git resolves refs/tags/ first), not starting with a remote's name
+    (`origin/main`), and none of git's own (HEAD, FETCH_HEAD, stash, any *_HEAD). Compared
+    without case, as on a case-insensitive filesystem `ORCH/x` is a file under
+    refs/heads/orch/ and `Feature/a` the ref of `feature/a`. Raises OrchestratorError."""
     folded = branch.casefold()
     reserved = RESERVED_PREFIX.casefold()
     if not git.valid_branch(branch) or folded.startswith(reserved) or folded == reserved[:-1]:
@@ -108,19 +119,51 @@ def check_branch(orch: Facade, project: Project, branch: str) -> None:
             f"branch {branch!r} is not allowed: a valid branch name, not under {RESERVED_PREFIX}"
             " (in any case)"
         )
+    if folded in SPECIAL_REFS or folded.endswith("_head"):
+        raise OrchestratorError(
+            f"branch {branch!r} is not allowed: git uses that name for a ref of its own"
+            " (HEAD, FETCH_HEAD, ORIG_HEAD, stash, any *_HEAD)"
+        )
     try:
         git.git(project.path, "check-ref-format", "--branch", branch)
     except git.GitError:
         raise OrchestratorError(f"branch {branch!r} is not a valid branch name") from None
+    if folded.startswith("refs/"):
+        raise OrchestratorError(
+            f"branch {branch!r} is not allowed: give the branch's name, not a ref (refs/...)"
+        )
+    remotes = git.git(project.path, "remote").split()
+    first = folded.split("/", 1)[0]
+    for remote in remotes:
+        if remote.casefold() == first:
+            raise OrchestratorError(
+                f"branch {branch!r} is not allowed: it starts with the remote {remote!r}, and"
+                " would shadow its remote-tracking branches"
+            )
     if git.branch_exists(project.path, branch):
         raise OrchestratorError(f"branch {branch!r} exists already; name a new one")
-    listed = git.git(project.path, "for-each-ref", "--format=%(refname:short)", "refs/heads")
-    for existing in listed.split():
-        if existing.casefold() == folded:
+    listed = git.git(
+        project.path, "for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes",
+        "refs/tags",
+    )  # fmt: skip
+    for ref in listed.split():
+        kind, _, existing = ref.removeprefix("refs/").partition("/")
+        if existing.casefold() != folded:
+            continue
+        if kind == "heads":
             raise OrchestratorError(
                 f"branch {branch!r} differs only in case from the existing {existing!r};"
                 " name a new one"
             )
+        if kind == "tags":  # git looks in refs/tags/ before refs/heads/
+            raise OrchestratorError(
+                f"branch {branch!r} is ambiguous with an existing tag ({ref}), which git would"
+                " pick instead of the branch; name a new one"
+            )
+        raise OrchestratorError(
+            f"branch {branch!r} is the name of an existing remote-tracking branch ({ref}),"
+            " which a branch of that name would shadow; name a new one"
+        )
     for agent in orch.store.list_agents(project.name):
         if agent.branch is not None and agent.branch.casefold() == folded:
             raise OrchestratorError(f"branch {branch!r} belongs to another agent ({agent.branch})")

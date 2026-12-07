@@ -44,6 +44,7 @@ from . import __version__, board, config, providers, sources
 from .providers import scan
 from .sources import credentials
 from .store import Store, now
+from .textfmt import code_point, hidden
 
 FILENAME = "project.toml"
 MAX_BYTES = 64 * 1024
@@ -110,7 +111,9 @@ def render(key: Key) -> str:
         if isinstance(part, int):
             text += f"[{part}]"
         else:
-            name = part if PLAIN_KEY.match(part) else json.dumps(part, ensure_ascii=False)
+            # A key with control or invisible characters is shown with them escaped.
+            plain = not any(hidden(c) for c in part)
+            name = part if PLAIN_KEY.match(part) else json.dumps(part, ensure_ascii=not plain)
             text += f".{name}" if text else name
     return text
 
@@ -138,18 +141,33 @@ def digest(data: Any) -> str:
     return hashlib.sha256(canonical(data)).hexdigest()
 
 
-def canonical_markdown(text: str) -> bytes:
+def canonical_entry(data: Any) -> bytes | None:
+    """The canonical form of data a project's file holds (an MCP server entry, an agent
+    definition's frontmatter or TOML), None when it has none: a lone surrogate (from a JSON
+    or frontmatter escape; UTF-8 cannot encode it, a ValueError) or an integer past int's
+    digit limit. Such an entry is skipped like an unreadable one, never raising."""
+    try:
+        return canonical(data)
+    except ValueError:
+        return None
+
+
+def canonical_markdown(text: str) -> bytes | None:
     """A Markdown agent definition's canonical form: the frontmatter as canonical JSON, a
-    newline, the body with \\r\\n as \\n and its trailing whitespace removed."""
+    newline, the body with \\r\\n as \\n and its trailing whitespace removed; None when
+    it has none (canonical_entry)."""
     meta, body, _ = scan.frontmatter(text)
-    body = body.replace("\r\n", "\n").rstrip()
-    return canonical(meta) + b"\n" + body.encode("utf-8")
+    head = canonical_entry(meta)
+    if head is None:
+        return None
+    return head + b"\n" + body.replace("\r\n", "\n").rstrip().encode("utf-8")
 
 
 def canonical_toml(text: str) -> bytes | None:
-    """A Codex agent definition's canonical form: the parsed TOML as canonical JSON."""
+    """A Codex agent definition's canonical form: the parsed TOML as canonical JSON; None
+    when it cannot be parsed or has no canonical form (canonical_entry)."""
     data = scan.parse_toml(text)
-    return None if data is None else canonical(data)
+    return None if data is None else canonical_entry(data)
 
 
 def sha(data: bytes) -> str:
@@ -187,6 +205,43 @@ def _datetimes(value: Any, key: Key, found: list[Key]) -> None:
     elif isinstance(value, list):
         for n, inner in enumerate(value):
             _datetimes(inner, (*key, n), found)
+
+
+# Where a value may hold a tab or a line break: the summary, and a source's `select` (the
+# adapter's own, such as a query written over several lines). Elsewhere, and in every key,
+# control and invisible characters are refused (textfmt.HIDDEN_CATEGORIES).
+MULTILINE = "\t\n\r"
+
+
+def _multiline(key: Key) -> bool:
+    return key[:1] == ("summary",) or (len(key) >= 3 and key[0] == "sources" and key[2] == "select")
+
+
+def _characters(check: Check, data: Any) -> None:
+    """Refuse control and invisible characters (NUL, ESC, DEL, C1 controls, zero-width and
+    bidi controls, tags, private use, unassigned code points, lone surrogates, line
+    separators) in keys and string values: they could hide text from the owner's display, or
+    carry it unseen into the lead's prompt. One error per key, naming the code point."""
+    todo: list[tuple[Key, Any]] = [((), data)]
+    while todo:
+        key, value = todo.pop()
+        if isinstance(value, str):
+            allowed = MULTILINE if _multiline(key) else ""
+            bad = next((c for c in value if c not in allowed and hidden(c)), None)
+            if bad is not None:
+                check.error(key, f"holds the control or invisible character {code_point(bad)}")
+        elif isinstance(value, dict):
+            for name, inner in value.items():
+                bad = next((c for c in name if hidden(c)), None)
+                if bad is not None:
+                    check.error(
+                        key,
+                        f"a key name holds the control or invisible character {code_point(bad)}",
+                    )
+                    continue
+                todo.append(((*key, name), inner))
+        elif isinstance(value, list):
+            todo.extend(((*key, n), inner) for n, inner in enumerate(value))
 
 
 def _is_str(check: Check, key: Key, value: Any, empty: bool = False) -> bool:
@@ -399,6 +454,7 @@ def _board(check: Check, table: dict[str, Any], names: set[str]) -> None:
 def check(data: dict[str, Any]) -> Check:
     """Check a parsed profile against the schema (version 1)."""
     found = Check()
+    _characters(found, data)
     stamps: list[Key] = []
     _datetimes(data, (), stamps)
     for key in stamps:
@@ -479,8 +535,9 @@ def _depth(data: Any) -> int:
 
 def parse(text: str, path: Path | None = None) -> File:
     """Parse and check a profile's text. Never raises for what the text holds: a file the
-    parser cannot take (invalid TOML, nesting deep enough to exhaust its recursion) or nests
-    deeper than MAX_DEPTH is an error of the file."""
+    parser cannot take (invalid TOML, nesting deep enough to exhaust its recursion), nests
+    deeper than MAX_DEPTH or cannot be put in canonical form (an integer past int's digit
+    limit, a lone surrogate) is an error of the file."""
     file = File(path or Path(FILENAME), True, text)
     try:
         data = tomllib.loads(text)
@@ -493,8 +550,16 @@ def parse(text: str, path: Path | None = None) -> File:
     if _depth(data) > MAX_DEPTH:
         file.errors.append(f"nested too deeply (at most {MAX_DEPTH} levels)")
         return file
+    try:
+        sha256 = digest(data)
+    except UnicodeEncodeError:  # a lone surrogate, which UTF-8 cannot encode (a ValueError)
+        file.errors.append("holds a character that is not valid Unicode (a lone surrogate)")
+        return file
+    except ValueError:  # an integer too long to write out (int's digit limit)
+        file.errors.append("holds an integer too large for a profile")
+        return file
     found = check(data)
-    file.data, file.sha256 = data, digest(data)
+    file.data, file.sha256 = data, sha256
     file.errors, file.unknown, file.known = found.errors, sorted(found.unknown), sorted(found.known)
     return file
 
@@ -568,6 +633,29 @@ class Approval:
             return set(json.loads(self.drift_seen or "[]"))
         except ValueError, TypeError:
             return set()
+
+
+def hidden_in_grants(pinned: dict[str, Any]) -> list[str]:
+    """Where the granted agent definitions hold control or invisible characters: one line
+    per definition, naming its file, the line and the code point. The pin covers the raw
+    text, which the owner could not see in full, so such a grant cannot be approved or
+    proposed. An entry of a JSON file (an MCP server, an opencode.json agent) is shown as
+    JSON, whose escapes (ensure_ascii) make every such character visible."""
+    found = []
+    for key, pin in sorted((pinned.get("entries") or {}).items()):
+        content = pin.get("content")
+        if not isinstance(content, str):
+            continue
+        for n, line in enumerate(content.split("\n"), 1):  # as shown: only \n breaks a line
+            line = line.removesuffix("\r")
+            bad = next((c for c in line if c != "\t" and hidden(c)), None)
+            if bad is not None:
+                found.append(
+                    f"{key}: {pin.get('path')} line {n} holds the control or invisible"
+                    f" character {code_point(bad)}"
+                )
+                break
+    return found
 
 
 def grants_servers(pinned: dict[str, Any]) -> bool:

@@ -137,11 +137,13 @@ class Orchestrator:
     profile_summary = project_profiles.profile_summary
     effective_profile = project_profiles.effective_profile
     lint_profile = project_profiles.lint_profile
+    review_profile = project_profiles.review_profile
     approve_profile = project_profiles.approve_profile
     revoke_profile = project_profiles.revoke_profile
     discover_project = project_profiles.discover_project
     profile_drift = project_profiles.profile_drift
     propose_profile = project_profiles.propose_profile
+    is_profile_proposal = project_profiles.is_proposal
 
     # -- agents -----------------------------------------------------------
 

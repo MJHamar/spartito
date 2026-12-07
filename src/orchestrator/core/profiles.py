@@ -85,10 +85,26 @@ def lint_profile(orch: Facade, project: str) -> profiles.File:
     return profiles.read(orch.project(project).path)
 
 
-def approve_profile(orch: Facade, project: str, sha256: str | None = None) -> profiles.Status:
-    """Approve the profile file as it is now, revoking the approval before. `sha256`: the
-    hash the owner was shown; refused when the file no longer has it. An approval of the same
-    hash that counts already is kept as it is."""
+def review_profile(orch: Facade, project: str) -> tuple[profiles.File, dict[str, Any] | None]:
+    """What an approval shows the owner: the profile file, checked, and the pins of what it
+    grants (each MCP server entry and agent definition, with its content), taken once; None
+    for a file that cannot be approved. Pass both to approve_profile, which approves exactly
+    these or refuses."""
+    found = orch.project(project)
+    file = profiles.read(found.path)
+    if not file.valid or file.data is None:
+        return file, None
+    return file, discovery.pins(file.data, found.path)
+
+
+def approve_profile(
+    orch: Facade, project: str, sha256: str | None = None, pins: dict[str, Any] | None = None
+) -> profiles.Status:
+    """Approve the profile file as it is now, revoking the approval before. `sha256` and
+    `pins`: the hash and the grants the owner was shown (review_profile); refused when the
+    file no longer has that hash or a grant changed since (an MCP server entry or an agent
+    definition), and the shown pins are the ones recorded. Without `pins`, they are taken
+    now. An approval of the same hash and pins that counts already is kept as it is."""
     found = orch.project(project)
     file = profiles.read(found.path)
     if not file.exists:
@@ -104,7 +120,16 @@ def approve_profile(orch: Facade, project: str, sha256: str | None = None) -> pr
         )
     current = profiles.latest(orch.store, found.name)
     assert file.data is not None
-    pins = discovery.pins(file.data, found.path)
+    fresh = discovery.pins(file.data, found.path)
+    if pins is None:
+        pins = fresh
+    elif (shown := discovery.pin_hashes(pins)) != (now_ := discovery.pin_hashes(fresh)):
+        changed = sorted(k for k in {*shown, *now_} if shown.get(k, "-") != now_.get(k, "-"))
+        raise OrchestratorError(
+            f"a grant of the profile of '{found.name}' changed since it was shown"
+            f" ({', '.join(changed)}): show it again"
+        )
+    _refuse_hidden(found.name, pins)
     if (
         current is None
         or current.sha256 != file.sha256
@@ -116,6 +141,14 @@ def approve_profile(orch: Facade, project: str, sha256: str | None = None) -> pr
         profiles.approve(orch.store, found.name, file, pins)
         discovery.settle(orch.store, found)
     return profiles.status(orch.store, found.name, found.path)
+
+
+def _refuse_hidden(project: str, pins: dict[str, Any]) -> None:
+    if found := profiles.hidden_in_grants(pins):
+        raise OrchestratorError(
+            f"a grant of the profile of '{project}' holds characters that cannot be shown,"
+            " so it cannot be approved: " + "; ".join(found)
+        )
 
 
 def revoke_profile(orch: Facade, project: str) -> profiles.Approval:
@@ -196,12 +229,13 @@ def propose_profile(orch: Facade, project: str, text: Any, agent_id: str) -> dic
         raise OrchestratorError(f"you may only act within project '{agent.project}'")
     if not isinstance(text, str) or not text.strip():
         raise OrchestratorError("toml must be the profile's text")
-    if len(text.encode("utf-8")) > profiles.MAX_BYTES:
+    if len(text.encode("utf-8", "surrogatepass")) > profiles.MAX_BYTES:
         raise OrchestratorError(f"the profile is too large (at most {profiles.MAX_BYTES} bytes)")
     file = profiles.parse(text.removeprefix("\ufeff"), profiles.path_of(found.path))
     if not file.valid or file.data is None:
         raise OrchestratorError("the profile has errors: " + "; ".join(file.errors))
     pins = discovery.pins(file.data, found.path)
+    _refuse_hidden(found.name, pins)
     row, superseded = profiles.propose(orch.store, found.name, file, pins)
     for decision_id in superseded:
         decisions.supersede(orch.store, decision_id, f"superseded by proposal #{row.id}")
@@ -385,6 +419,12 @@ def _approve(orch: Facade, row: profiles.Approval, pins: dict[str, Any], private
             raise
     finally:
         writer.close()
+
+
+def is_proposal(orch: Facade, decision_id: int) -> bool:
+    """Whether the decision asks about a profile proposal (answering it approves or rejects
+    the profile: the owner's alone)."""
+    return profiles.of_decision(orch.store, decision_id) is not None
 
 
 def answer_proposal(orch: Facade, decision_id: int, answer: Any) -> dict[str, Any] | None:

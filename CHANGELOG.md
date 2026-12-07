@@ -12,8 +12,12 @@ chosen is in the
 - The project profile, read-only: a repository can describe its environment in
   `.orch/project.toml` (summary, rules, skills, agent definitions, MCP servers, conventions,
   role mapping, task sources). `spartito project profile NAME` shows its state, `lint` checks
-  it, `approve` approves it (only the latest approval counts) and `revoke` drops the approval;
-  a changed file is drift, and the approved copy applies. Agents see the state in
+  it, `approve` approves it (only the latest approval counts) and `revoke` drops the approval,
+  both the owner's alone (refused in an agent's turn and in a `chat` session, as is `decide`
+  on a profile proposal); `approve` approves exactly the file and grants it showed; a
+  profile, or a granted agent definition, with control or invisible characters (NUL, ESC,
+  zero-width, bidi, tags, variation selectors and other invisible ones) is refused; a changed file is drift, and the
+  approved copy applies. Agents see the state in
   `list_projects` and the profile with the MCP tool `get_project_profile` (a lead for its own
   project). It does not change what agents get yet.
 - Discovery and drift of the project profile: `spartito project discover NAME` lists what a
@@ -83,7 +87,8 @@ chosen is in the
   approve`, the Profile tab) says that an approved server runs with the agent's rights and
   that the repository code its command runs is not pinned.
 - `spartito spawn --branch` and `branch` in `spawn_agent` create an agent's worktree on a new
-  branch of the project's naming instead of `orch/<agent-id>`; a turn that leaves its
+  branch of the project's naming instead of `orch/<agent-id>` (never a `refs/` name, a tag, a
+  remote-tracking branch, a name starting with a remote's, or git's own such as `HEAD`); a turn that leaves its
   worktree on another branch records a warning that the parent's notification shows.
 - OpenCode (`opencode`, 2.2.3 or later; tested with 2.3.2) is the third supported harness,
   after Claude Code and Codex: projects and agents can run on it, and `spartito providers`

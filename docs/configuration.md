@@ -545,10 +545,15 @@ profile in its prompt and a wider loadout
 checked, approved and shown.
 Like `.orch/loadout.toml` it is read from the project's main checkout, never from a
 worktree, so an untracked (gitignored) file works too. A profile applies only once you
-approve it (`spartito project profile approve NAME`); a file that came with a clone has no
-effect. The approval keeps a copy in the database, which applies while the file differs from
-it (drift), and pins the MCP server entries and agent definitions the profile grants; a
-changed pin is drift too. `spartito project discover NAME` lists what the repository defines,
+approve it (`spartito project profile approve NAME`, yours alone: refused in an agent's turn);
+a file that came with a clone has no effect. The approval binds what it showed you: the file's
+hash and each MCP server entry and agent definition it grants; one that changed meanwhile
+refuses the approval. A profile with control or invisible characters (NUL, ESC, zero-width,
+bidi, tag or variation-selector characters) has errors and cannot be approved, nor can a
+granted agent definition that holds them. The approval keeps a copy in the database, which
+applies while the file differs from it (drift), and pins the MCP server entries and agent
+definitions the profile grants; a changed pin is drift too. `spartito project discover NAME`
+lists what the repository defines,
 from which a lead drafts a profile and proposes it (`propose_project_profile`); you approve
 or reject the proposal as a decision. The commands: [usage.md](usage.md#projects). Agents
 see the state in `list_projects` and the whole profile with `get_project_profile`

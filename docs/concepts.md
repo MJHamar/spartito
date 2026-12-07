@@ -90,8 +90,11 @@ or agent's branch with `--base`). The base branch is the branch checked out when
 was registered (`spartito project add`). Agent ids are the given name (or role) plus four hex
 characters, e.g. `fix-login-3f2a`. `--branch` (`branch` in `spawn_agent`) names a new branch
 instead, such as the project's `feature/PROJ-123-login-reset`; it must be a valid branch name
-that does not exist yet (in any letter case) and is not under `orch/` (nor `ORCH/`). If an agent's turn leaves its worktree on
-another branch (a project command switched it), the turn records a warning that its parent's
+that does not exist yet (in any letter case), is not under `orch/` (nor `ORCH/`) and
+collides with no tag, remote-tracking branch, remote (`origin/main` is refused) or name of
+git's own (`HEAD`, `stash`, any `*_HEAD`). If an agent's
+turn leaves its worktree on another branch (a project command switched it), the turn records
+a warning that its parent's
 notification and `get_agent` show; Spartito keeps following the agent's own branch. An agent
 can also work in another agent's worktree
 (`--share`, for review, test or fix), or in the main checkout (`--no-worktree`).

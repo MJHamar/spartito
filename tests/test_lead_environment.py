@@ -340,9 +340,11 @@ def test_checkout_only_is_kept_per_base_commit(
     def no_tree(*args: object) -> None:
         raise AssertionError("asked git again")
 
-    monkeypatch.setattr(lead_env.git, "committed", no_tree)
-    assert lead_env.checkout_only(repo, "main", ENVIRONMENT) == first
-    monkeypatch.undo()
+    home = config.home()
+    with monkeypatch.context() as m:  # undo() would also drop the fixture's ORCH_HOME
+        m.setattr(lead_env.git, "committed", no_tree)
+        assert lead_env.checkout_only(repo, "main", ENVIRONMENT) == first
+    assert config.home() == home
 
     # The base moves on: answered again, for the new commit.
     commit(repo, "the private skill")
@@ -358,9 +360,9 @@ def test_when_git_cannot_tell_the_section_has_the_general_line(
     def timed_out(*args: object, **kwargs: object) -> None:
         raise lead_env.git.GitError("git ls-tree: no answer within 5 s")
 
-    monkeypatch.setattr(lead_env.git, "_run", timed_out)
-    assert lead_env.checkout_only(repo, "main", ENVIRONMENT) is None
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(lead_env.git, "_run", timed_out)
+        assert lead_env.checkout_only(repo, "main", ENVIRONMENT) is None
     # Nothing was kept from the timeout: the next turn's answer is git's.
     assert lead_env.checkout_only(repo, "main", ENVIRONMENT) == [".claude/skills/private"]
 

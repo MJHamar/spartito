@@ -41,6 +41,7 @@ from .settings import (
     KEEP_AWAKE,
     TIERS,
 )
+from .textfmt import escaped, visible
 from .textfmt import fit_line as one_line
 
 # Help texts are wrapped in the source: Markdown reflows them (Rich markup would keep every
@@ -743,7 +744,13 @@ def project_discover(
 
 
 def profile_lines(profile: dict[str, Any]) -> list[str]:
-    """The profile's main points as shown before an approval and by `profile show`."""
+    """The profile's main points as shown before an approval and by `profile show`, without
+    control or invisible characters (a profile that has them cannot be approved, but is
+    shown)."""
+    return [visible(line) for line in _profile_lines(profile)]
+
+
+def _profile_lines(profile: dict[str, Any]) -> list[str]:
     lines = []
     if profile.get("summary"):
         lines.append(f"summary:   {one_line(profile['summary'], 200)}")
@@ -814,16 +821,34 @@ def profile_show(
         )
         for line in profile_lines(status.proposal.data):
             typer.echo(f"  {line}")
-        for key, grant in proposal["grants"].items():
-            typer.echo(f"  grant:   {key}  {grant.get('path')}  sha256 {grant.get('sha256')}")
-            content = grant.get("content")
-            text = content if isinstance(content, str) else json.dumps(content, indent=2)
-            for line in text.rstrip().splitlines():
-                typer.echo(f"           | {line}")
-        for key in proposal["unpinned"]:
-            typer.secho(f"  not found: {key} (not pinned)", fg=typer.colors.YELLOW)
+        print_grants(proposal["grants"], proposal["unpinned"], "  ")
         if proposal["server_risk"]:
             typer.secho(f"  servers: {proposal['server_risk']}", fg=typer.colors.YELLOW)
+
+
+def print_grants(entries: dict[str, Any], missing: list[str], indent: str = "") -> None:
+    """Each MCP server entry and agent definition a profile grants, in full, as pinned; and
+    those not found. A control or invisible character is shown as ⟨U+XXXX⟩, with a warning
+    (such a grant cannot be approved); a JSON entry is shown with JSON's escapes."""
+    for key, grant in entries.items():
+        head = f"{indent}grant:   {key}  {grant.get('path')}  sha256 {grant.get('sha256')}"
+        typer.echo(escaped(head))
+        content = grant.get("content")
+        text = content if isinstance(content, str) else json.dumps(content, indent=2)
+        marked = False
+        for line in text.rstrip().split("\n"):
+            line = line.removesuffix("\r")
+            shown = escaped(line, "\t")
+            marked = marked or shown != line
+            typer.echo(f"{indent}         | {shown}")
+        if marked:
+            typer.secho(
+                f"{indent}warning: {escaped(key)} holds control or invisible characters, shown"
+                " as ⟨U+XXXX⟩; it cannot be approved",
+                fg=typer.colors.YELLOW,
+            )
+    for key in missing:
+        typer.secho(escaped(f"{indent}not found: {key} (not pinned)"), fg=typer.colors.YELLOW)
 
 
 @profile_app.command("lint")
@@ -850,15 +875,17 @@ def profile_approve(
     project: str,
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Approve without asking.")] = False,
 ) -> None:
-    """Approve the project's profile file as it is now. Only the latest approval counts: it
-    revokes the one before. The approved copy is kept, and applies while the file differs
-    from it (drift)."""
-    o = orch()
+    """Approve the project's profile file as it is now, with the MCP server entries and agent
+    definitions it grants, shown in full first; refused when any of them changes before the
+    approval. Only the latest approval counts: it revokes the one before. The approved copy
+    is kept, and applies while the file differs from it (drift). The owner's alone: refused
+    in an agent's turn and in a `{cli} chat` session."""
+    o = owner_only("project profile approve")
     try:
-        file = o.lint_profile(project)
+        file, pins = o.review_profile(project)
     except OrchestratorError as exc:
         raise fail(exc) from None
-    if not file.valid or file.data is None:
+    if not file.valid or file.data is None or pins is None:
         reasons = "; ".join(file.errors) or "it is missing"
         raise fail(f"cannot approve {file.path}: {reasons}")
     typer.echo(f"file:      {file.path}")
@@ -871,12 +898,15 @@ def profile_approve(
             " after another approval)",
             fg=typer.colors.YELLOW,
         )
+    print_grants(pins.get("entries") or {}, pins.get("missing") or [])
+    if hidden := profiles.hidden_in_grants(pins):
+        raise fail("cannot approve: " + escaped("; ".join(hidden)))
     if (file.data.get("environment") or {}).get("mcp_servers"):
         typer.secho(f"servers:   {profiles.SERVER_RISK}", fg=typer.colors.YELLOW)
     if not yes and not typer.confirm("Approve this profile?"):
         raise typer.Exit(1)
-    try:
-        status = o.approve_profile(project, file.sha256)
+    try:  # exactly what was shown: refused when the file or a grant changed since
+        status = o.approve_profile(project, file.sha256, pins)
     except OrchestratorError as exc:
         raise fail(exc) from None
     typer.echo(f"approved {project}  sha256 {file.sha256}  (profile: {status.state})")
@@ -901,7 +931,7 @@ def profile_drift(
         typer.echo(f"no approved profile (profile: {found.state})")
         return
     for line in found.lines():
-        typer.secho(f"drift: {line}", fg=typer.colors.YELLOW)
+        typer.secho(f"drift: {escaped(line)}", fg=typer.colors.YELLOW)
     if not found.items:
         typer.echo("no drift")
     else:
@@ -911,9 +941,11 @@ def profile_drift(
 @profile_app.command("revoke")
 def profile_revoke(project: str) -> None:
     """Revoke the project's profile approval without approving another. The file stays; it
-    applies again only after a new approval."""
+    applies again only after a new approval. The owner's alone: refused in an agent's turn
+    and in a `{cli} chat` session."""
+    o = owner_only("project profile revoke")
     try:
-        revoked = orch().revoke_profile(project)
+        revoked = o.revoke_profile(project)
     except OrchestratorError as exc:
         raise fail(exc) from None
     typer.echo(f"revoked the approval of {project} (sha256 {revoked.sha256})")
@@ -1183,9 +1215,14 @@ def decide(
     decision_id: int,
     answer: Annotated[str, typer.Argument(help="An option number, or free text.")],
 ) -> None:
-    """Answer a decision; the agent receives it as a message from you."""
+    """Answer a decision; the agent receives it as a message from you. The decision of a
+    profile proposal is the owner's alone: refused in an agent's turn and in a `{cli} chat`
+    session."""
+    o = orch()
+    if o.is_profile_proposal(decision_id):
+        o = owner_only("decide")
     try:
-        result = orch().answer_decision(decision_id, answer)
+        result = o.answer_decision(decision_id, answer)
     except OrchestratorError as exc:
         raise fail(exc) from None
     chosen = result["decision"]["answer"]
@@ -2502,16 +2539,17 @@ credential_app = typer.Typer(
 source_app.add_typer(credential_app, name="credential")
 
 
-def owner_only(action: str) -> Orchestrator:
-    """A credential is the owner's: refused in a `chat` session and in an agent's turn."""
+def owner_only(command: str) -> Orchestrator:
+    """A command that is the owner's alone (a credential, approving or revoking a profile):
+    refused in a `chat` session and in an agent's turn. `command`: as typed after the CLI's
+    name, e.g. `source credential set`."""
     if os.environ.get(CHAT_ENV):
         raise fail(
-            f"`{CLI} source credential {action}` is refused in a `{CLI} chat` session: run it"
-            " in your own shell"
+            f"`{CLI} {command}` is refused in a `{CLI} chat` session: run it in your own shell"
         )
     o = orch()
     if calling_agent(o) is not None:
-        raise fail(f"`{CLI} source credential {action}` is the owner's: refused in an agent's turn")
+        raise fail(f"`{CLI} {command}` is the owner's: refused in an agent's turn")
     return o
 
 
@@ -2558,7 +2596,7 @@ def credential_set(
     fetch. Setting it again restarts a source its host refused. Example:
     `{cli} source credential set tracker-main --kind issue-tracker:example --url
     https://tracker.example.com --auth basic`"""
-    o = owner_only("set")
+    o = owner_only("source credential set")
     secret = None if env is not None else read_secret(auth)
     try:
         done = o.set_source_credential(name, kind, url, auth, secret=secret, env=env)
@@ -2580,7 +2618,7 @@ def credential_set(
 def credential_rm(name: str) -> None:
     """Delete a credential and its keychain item. Profiles that name it keep the name; their
     sources fail until a credential of the name is set again."""
-    o = owner_only("rm")
+    o = owner_only("source credential rm")
     try:
         done = o.remove_source_credential(name)
     except OrchestratorError as exc:
