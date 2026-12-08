@@ -591,9 +591,18 @@ async function loadProfile(again) {
   }
 }
 
+// Control and invisible characters written out as ⟨U+XXXX⟩, as the command line shows them
+// (textfmt.escaped): a project's text could otherwise hide what it says. `keep`: the ones
+// left as they are (line breaks and tabs of a multi-line text).
+const HIDDEN_RE = /[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zl}\p{Zp}͏ᅟᅠ឴឵᠎⁠-⁯⠀ㅤ︀-️﻿ﾠ\u{E0100}-\u{E01EF}]/gu;
+function escapeHidden(value, keep = '') {
+  return String(value ?? '').replace(HIDDEN_RE, c => keep.includes(c) ? c
+    : `⟨U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}⟩`);
+}
+
 function renderProfile(box, name, data) {
-  const { status, drift } = data, facts = el('dl');
-  const fact = (key, value) => { if (value) facts.append(el('dt', '', key), el('dd', '', String(value))); };
+  const { status, drift } = data, facts = el('dl'), lines = text => escapeHidden(text, '\n\t');
+  const fact = (key, value) => { if (value) facts.append(el('dt', '', key), el('dd', '', escapeHidden(value))); };
   fact('State', status.state);
   fact('File', `${status.file.path}${status.file.exists ? '' : ' (none)'}`);
   if (status.approval) fact('Approved', `${status.approval.sha256.slice(0, 12)} at ${status.approval.approved_at}`);
@@ -603,24 +612,95 @@ function renderProfile(box, name, data) {
   fact('MCP servers', status.approval?.server_risk);
   const parts = [facts];
   if (drift.approved) {
-    const lines = drift.drift.map(d => `${d.kind} ${d.key}: ${d.what}${d.detail ? ` (${d.detail})` : ''}`);
-    parts.push(el('h4', '', 'Drift'), el('pre', '', lines.length ? lines.join('\n') : 'No drift.'));
+    const found = drift.drift.map(d => `${d.kind} ${d.key}: ${d.what}${d.detail ? ` (${d.detail})` : ''}`);
+    parts.push(el('h4', '', 'Drift'), el('pre', '', found.length ? lines(found.join('\n')) : 'No drift.'));
   }
   const proposal = status.proposal;
   if (proposal) {
     parts.push(el('h4', '', `Proposal #${proposal.id}: waiting for decision #${proposal.decision_id}`));
     const grants = Object.entries(proposal.grants || {}).map(([key, grant]) => `${key}  ${grant.path}  ${(grant.sha256 || '').slice(0, 12)}\n`
       + (typeof grant.content === 'string' ? grant.content : JSON.stringify(grant.content, null, 2)));
-    if (grants.length) parts.push(el('pre', '', grants.join('\n\n')));
+    if (grants.length) parts.push(el('pre', '', lines(grants.join('\n\n'))));
     if (proposal.server_risk) parts.push(el('p', 'empty-note', proposal.server_risk));
-    if ((proposal.unpinned || []).length) parts.push(el('p', 'empty-note', `Not found: ${proposal.unpinned.join(', ')}`));
-    parts.push(el('pre', '', proposal.text || ''));
+    if ((proposal.unpinned || []).length) parts.push(el('p', 'empty-note', escapeHidden(`Not found: ${proposal.unpinned.join(', ')}`)));
+    parts.push(el('pre', '', lines(proposal.text || '')));
   }
   const found = el('div');
   const actions = el('div', 'profile-actions');
   actions.append(button('ghost', 'restore', 'Refresh', () => loadProfile(true)),
     button('ghost', null, 'Discover', () => discoverInto(found, name)));
-  box.replaceChildren(actions, ...parts, found);
+  box.replaceChildren(actions, ...parts, ...rosterBlock(name, data.roster), found);
+}
+
+// The Agents block: the project's agent roster, read only, and in the state `none` the
+// button that writes and approves the default (the owner's, shown first).
+function rosterBlock(name, roster) {
+  if (!roster) return [];
+  const { status, drift, agents, diff } = roster, facts = el('dl'), lines = text => escapeHidden(text, '\n\t');
+  const fact = (key, value) => { if (value) facts.append(el('dt', '', key), el('dd', '', escapeHidden(value))); };
+  fact('State', `${status.state}${status.drift ? ` (${status.drift})` : ''}`);
+  fact('File', `${status.file.path}${status.file.exists ? '' : ' (none)'}`);
+  const approval = status.approval;
+  if (approval) fact('Approved', `${approval.sha256.slice(0, 12)} at ${approval.approved_at}`
+    + (approval.derived_from ? ` (narrowed at once from #${approval.derived_from})` : ''));
+  fact('Default', status.default);
+  fact('Held', (status.held_agents || []).join(', '));
+  fact('Errors', [...status.file.errors, ...(status.error ? [status.error] : [])].join('; '));
+  const parts = [el('h4', '', 'Agents'), facts];
+  if ((agents || []).length) {
+    const table = el('table', 'roster-table'), head = el('tr');
+    for (const title of ['Agent', 'Source', 'Grants', 'Description']) head.append(el('th', '', title));
+    table.append(head);
+    for (const agent of agents) {
+      const servers = agent.mcp_servers, marks = [agent.skills ? 'skills' : '',
+        servers && servers.length ? `mcp ${Array.isArray(servers) ? servers.join(', ') : servers}` : '',
+        agent.answers === 'prose' ? 'prose' : '', agent.lead_only ? 'lead-only' : '',
+        agent.unavailable ? `unavailable: ${agent.unavailable}` : ''].filter(Boolean);
+      const row = el('tr');
+      for (const text of [agent.name, agent.source || '', marks.join('; '), agent.description || '']) row.append(el('td', '', escapeHidden(text)));
+      table.append(row);
+    }
+    const wrap = el('div', 'table-wrap'); wrap.append(table);
+    parts.push(wrap);
+  }
+  if (drift?.approved) {
+    const found = drift.drift.map(d => `${d.kind} ${d.key}: ${d.what}${d.detail ? ` (${d.detail})` : ''}`);
+    parts.push(el('h4', '', 'Roster drift'), el('pre', '', found.length ? lines(found.join('\n')) : 'No drift.'));
+  }
+  const proposal = status.proposal;
+  if (proposal) {
+    parts.push(el('h4', '', `Roster proposal #${proposal.id}: waiting for decision #${proposal.decision_id}`));
+    const changes = diff ? [['Widens', diff.widens], ['Narrows', diff.narrows], ['Other', diff.other]]
+      .flatMap(([label, items]) => items.map(item => `${label}: ${item}`)) : [];
+    if (changes.length) parts.push(el('pre', '', lines(changes.join('\n'))));
+    parts.push(el('pre', '', lines(proposal.text || '')));
+  }
+  if (status.state === 'none') {
+    const actions = el('div', 'profile-actions');
+    actions.append(button('ghost', null, 'Create the default roster', () => createRoster(name)));
+    parts.push(el('p', 'empty-note', "No agent roster: Spartito's roles apply (the interim roster)."), actions);
+  }
+  return parts;
+}
+
+async function createRoster(name) {
+  const path = `/api/projects/${encodeURIComponent(name)}/agents/init`;
+  try {
+    const { preview } = await call(path, {});
+    const notes = [...preview.translated.map(line => `translated: ${line}`), ...preview.left_out.map(line => `left out: ${line}`)];
+    confirmDialog({
+      title: `Write and approve the agent roster of ${name}?`,
+      text: escapeHidden([preview.text.trimEnd(), ...notes].join('\n'), '\n'),
+      ok: 'Write and approve',
+      action: async () => {
+        const done = await call(path, { sha256: preview.sha256 });
+        toast(`Agent roster written, untracked (roster: ${done.roster}); commit it to share it`);
+        loadProfile(true);
+      },
+    });
+  } catch (error) {
+    toast(error.message, true);
+  }
 }
 
 async function discoverInto(box, name) {
@@ -2377,6 +2457,15 @@ function inherited(tier, providerName, key, projectName) {
   return from(state.settings.projects[projectName]) || from(state.settings.global);
 }
 
+// The agents a project's new agent can be: its roster's (and a lead), when one applies;
+// else Spartito's roles.
+function spawnRoles(project) {
+  const roster = project.roster?.agents;
+  if (!roster) return state.roles;
+  const named = roster.map(agent => ({ ...agent, description: escapeHidden(agent.description || '') }));
+  return [...named, ...state.roles.filter(r => r.lead && !roster.some(a => a.name === r.name))];
+}
+
 function openAgentDialog(project) {
   const dialog = $('agentDialog'), field = name => dialog.querySelector(`[name=${name}]`);
   dialog.querySelector('form').reset();
@@ -2405,7 +2494,7 @@ function openAgentDialog(project) {
     dialog.querySelector('[data-capabilities-field]').hidden = !capChoices.length;
   }
   const sync = () => {
-    const role = state.roles.find(r => r.name === current('role')), chosen = provider(current('provider'));
+    const role = spawnRoles(project).find(r => r.name === current('role')), chosen = provider(current('provider'));
     const tier = role?.lead ? 'lead' : 'worker';
     const model = inherited(tier, chosen.name, 'model', project.name);
     const effort = inherited(tier, chosen.name, 'effort', project.name);
@@ -2422,7 +2511,7 @@ function openAgentDialog(project) {
   // The provider: the one the user picked, else the role's (a server older than this page names
   // none), else the project's default; the first of these that can run here, else any that can.
   let picked = null;
-  const roleProvider = () => state.roles.find(r => r.name === current('role'))?.provider || null;
+  const roleProvider = () => spawnRoles(project).find(r => r.name === current('role'))?.provider || null;
   const wanted = () => picked || roleProvider() || project.default_provider;
   const group = dialog.querySelector('[data-segment=provider]');
   const drawProviders = () => {
@@ -2431,7 +2520,7 @@ function openAgentDialog(project) {
     sync();
   };
   choices(dialog.querySelector('[data-cards=role]'), 'radio', 'role',
-    state.roles.map(r => [r.name, r.name, r.description]), 'worker', drawProviders);
+    spawnRoles(project).map(r => [r.name, r.name, r.description]), project.roster?.default || 'worker', drawProviders);
   group.replaceChildren();
   drawProviders();
   providerViews.set(dialog, drawProviders);

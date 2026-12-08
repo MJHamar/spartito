@@ -19,7 +19,7 @@ NAMES = (
     "provider", "providerLabel", "canRun", "isUsable", "pickProvider", "providerTitle",
     "unavailableText", "checkProviders", "providerViews", "providersChanged",
     "modelLabel", "modelOptions", "providerChoices", "providerHint", "shownProvider",
-    "openProjectDialog", "inherited", "openAgentDialog", "renderSettings", "defaultProviderBox",
+    "openProjectDialog", "inherited", "openAgentDialog", "spawnRoles", "HIDDEN_RE", "escapeHidden", "renderSettings", "defaultProviderBox",
     "setupSlot", "setupBusy", "bumpSetup", "inherits", "settingLabel", "renderSetup",
     "buildProviderControl", "moveAgent", "moved", "setupRequest", "describe", "markOwn",
     "markExtras", "buildControl", "sendMessage", "renderCacheInfo", "showCacheTip", "cacheTipKey",
@@ -992,3 +992,26 @@ out({ recheck, redrawn: group.children[1].children[0] !== radio, chosen: checked
         "redrawn": True,
         "chosen": ["claude"],
     }
+
+
+def test_the_spawn_dialog_lists_the_roster() -> None:
+    result = run_page(
+        """
+state.roles = [{ name: 'worker', description: 'Does one task.', lead: false },
+  { name: 'lead', description: 'Leads.', lead: true }];
+openAgentDialog({ name: 'my-app', default_provider: 'claude', agents: [],
+  roster: { state: 'approved', default: 'implementer', agents: [
+    { name: 'implementer', description: 'Implements​.', provider: null },
+    { name: 'reviewer', description: 'Reviews.', provider: 'codex' }] } });
+const cards = agentDialog.querySelector('[data-cards=role]');
+const roles = labelled(cards).map(r => [r.value, r.checked, r.text]);
+await opened.at(-1).submit(formData(agentDialog));
+out({ roles, sent: posted.at(-1).body.role });
+"""
+    )
+    assert result["roles"] == [
+        ["implementer", True, "implementerImplements⟨U+200B⟩."],
+        ["reviewer", False, "reviewerReviews."],
+        ["lead", False, "leadLeads."],
+    ]
+    assert result["sent"] == "implementer"

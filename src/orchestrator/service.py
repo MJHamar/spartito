@@ -197,6 +197,9 @@ class Orchestrator:
     change_roster = project_roster.change_roster
     remove_roster_agent = project_roster.remove_agent
     roster_proposal_diff = project_roster.proposal_diff
+    roster_view = project_roster.roster_view
+    preview_roster = project_roster.preview_roster
+    spawn_choices = project_roster.spawn_choices
 
     # -- agents -----------------------------------------------------------
 

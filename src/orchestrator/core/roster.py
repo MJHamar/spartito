@@ -553,3 +553,50 @@ def remove_agent(orch: Facade, project: str, agent: str) -> dict[str, Any]:
     """`project agents rm`: remove an agent from the approved roster, a narrowing applied
     at once (the owner's)."""
     return change_roster(orch, project, {agent: None})
+
+
+# -- the dashboard ---------------------------------------------------------------------
+
+
+def roster_view(orch: Facade, project: str) -> dict[str, Any]:
+    """The Profile tab's Agents block, read only: the roster's status, its drift, the agents
+    that can be started (list_roles), and the waiting proposal's diff."""
+    change = proposal_diff(orch, project)
+    return {
+        "status": roster_status(orch, project).to_dict(),
+        "drift": roster_drift(orch, project).to_dict(),
+        "agents": role_listing(orch, project),
+        "diff": change.to_dict() if change is not None else None,
+    }
+
+
+def preview_roster(orch: Facade, project: str) -> dict[str, Any]:
+    """What `init` would write and approve (generate_roster), with its hash: shown to the
+    owner first, then passed to init_roster."""
+    generated = generate_roster(orch, project)
+    return {
+        "text": generated.text,
+        "sha256": roster.parse(generated.text).sha256,
+        "translated": generated.translated,
+        "left_out": generated.left_out,
+    }
+
+
+def spawn_choices(orch: Facade, project: Project) -> dict[str, Any] | None:
+    """The agents the spawn dialog offers in a project whose roster applies: its state, its
+    default and each agent's name, description and provider (the roles of before, None,
+    under the interim roster). Never raises."""
+    try:
+        status = roster.safe_status(orch.store, project.name, project.path)
+        if not status.counts:
+            return None
+        return {
+            "state": status.state,
+            "default": status.default,
+            "agents": [
+                {"name": e.name, "description": e.description, "provider": e.provider}
+                for e in status.entries()
+            ],
+        }
+    except Exception:
+        return None

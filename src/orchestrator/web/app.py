@@ -163,7 +163,12 @@ def state(orch: Orchestrator, request: Request, body: dict) -> dict[str, Any]:
         # Its provider is the one it would get now, without waiting for a check.
         "orchestrator_setup": None if top else orch.setup(ORCHESTRATOR_ID, wait=False),
         "projects": [
-            {**asdict(project), "agents": [a for a in agents if a["project"] == project.name]}
+            {
+                **asdict(project),
+                "agents": [a for a in agents if a["project"] == project.name],
+                # The agents its roster offers the spawn dialog; null: Spartito's roles.
+                "roster": orch.spawn_choices(project),
+            }
             for project in orch.projects()
         ],
         # The supported harnesses and which can run here; never waits for a CLI: what is
@@ -311,7 +316,20 @@ def project_profile(orch: Orchestrator, request: Request, body: dict) -> dict[st
     return {
         "status": orch.profile_status(name).to_dict(),
         "drift": orch.profile_drift(name).to_dict(),
+        # The Agents block: the agent roster, its drift, its agents, a proposal's diff.
+        "roster": orch.roster_view(name),
     }
+
+
+def init_agents(orch: Orchestrator, request: Request, body: dict) -> dict[str, Any]:
+    """The "Create the default roster" button (`project agents init`), the owner's: without `sha256`
+    what would be written (`preview`), to show; with the `sha256` shown, written and
+    approved, refused when it is no longer what was shown."""
+    name = request.path_params["name"]
+    sha256 = optional(body, "sha256")
+    if not sha256:
+        return {"preview": orch.preview_roster(name)}
+    return {"roster": orch.init_roster(name, sha256).state}
 
 
 def project_discover(orch: Orchestrator, request: Request, body: dict) -> dict[str, Any]:
@@ -596,6 +614,7 @@ app = Starlette(
         Route("/api/projects/{name}/archive", api(archive_safe), methods=["POST"]),
         Route("/api/projects/{name}/profile", api(project_profile)),
         Route("/api/projects/{name}/discover", api(project_discover)),
+        Route("/api/projects/{name}/agents/init", api(init_agents), methods=["POST"]),
         Route("/api/orchestrator", api(message_orchestrator), methods=["POST"]),
         Route("/api/settings", api(save_settings), methods=["POST"]),
         Route("/api/capabilities", api(list_capabilities)),

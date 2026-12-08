@@ -449,3 +449,46 @@ def test_the_lead_section_says_when_no_roster_applies(
     init(orch, project)  # an approved roster: no such line
     agents = roster.safe_status(orch.store, project, repo)
     assert lead_env.NO_ROSTER not in lead_env.section(status, [], "main", agents)
+
+
+# -- the dashboard's API ------------------------------------------------------------------------
+
+
+def test_the_dashboard_api_of_the_roster(
+    orch: Orchestrator, repo: Path, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.testclient import TestClient
+
+    from orchestrator.web.app import app
+
+    monkeypatch.delenv("ORCH_AGENT_ID", raising=False)
+    origin = {"origin": "http://localhost"}
+    path = f"/api/projects/{project}/agents/init"
+    with TestClient(app, base_url="http://localhost") as client:
+        data = client.get(f"/api/projects/{project}/profile").json()
+        assert data["roster"]["status"]["state"] == "none"
+        assert "worker" in [a["name"] for a in data["roster"]["agents"]]
+        assert client.get("/api/state").json()["projects"][0]["roster"] is None
+        # Same origin and a loopback Host only.
+        assert client.post(path, json={}).status_code == 403
+        assert (
+            client.post(path, json={}, headers={"origin": "http://evil.example"}).status_code == 403
+        )
+        bad_host = {"host": "evil.example", "origin": "http://evil.example"}
+        assert client.post(path, json={}, headers=bad_host).status_code == 403
+        preview = client.post(path, json={}, headers=origin).json()["preview"]
+        assert "[agents.worker]" in preview["text"] and not (repo / AGENTS_TOML).exists()
+        stale = client.post(path, json={"sha256": "0" * 64}, headers=origin)
+        assert stale.status_code == 400 and not (repo / AGENTS_TOML).exists()
+        done = client.post(path, json={"sha256": preview["sha256"]}, headers=origin).json()
+        assert done == {"roster": "approved"}
+        again = client.post(path, json={}, headers=origin)
+        assert again.status_code == 400 and "has an agent roster already" in again.json()["error"]
+        listed = client.get("/api/state").json()["projects"][0]["roster"]
+        assert listed["default"] == "worker" and listed["agents"][0]["name"] == "worker"
+        agent = lead_of(orch, project)
+        monkeypatch.setenv("ORCH_AGENT_ID", agent.id)
+        proposed = change(project, {"notes": {"prompt": "Take notes."}})
+        data = client.get(f"/api/projects/{project}/profile").json()["roster"]
+        assert data["status"]["proposal"]["decision_id"] == proposed["decision_id"]
+        assert data["diff"]["widens"] == ["adds notes (inline prompt)"]

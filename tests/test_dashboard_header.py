@@ -17,6 +17,7 @@ NAMES = (
     "renderWelcome", "renderQueue", "shownProvider", "contextText", "tokenText", "DETAILS_NAME", "DETAIL_GROUPS", "SUGGESTIONS",
     "detailNames", "detailShown", "activeDetailTab", "detailTabKey", "selectDetailTab", "syncDetailTabs",
     "tabKeyMove", "detailAvailable", "loadProfile", "renderProfile", "discoverInto",
+    "rosterBlock", "createRoster", "confirmDialog",
 )  # fmt: skip
 
 PRELUDE = r"""
@@ -384,3 +385,77 @@ out({ worker, offered, called: posted.map(p => p.path), text: shownText($('profi
     text = result["text"]
     assert "Stateapproved" in text and "mcp:.mcp.json:docs-db (bbbbbbbbbbbb)" in text
     assert "Driftpin mcp:.mcp.json:docs-db: changed (.mcp.json)" in text
+
+
+ROSTER_REPLY = r"""
+const ROSTER = { status: { state: 'approved', drift: null, error: null, default: 'implementer', held_agents: [],
+    file: { path: '~/src/my-app/.orch/agents.toml', exists: true, errors: [] },
+    approval: { sha256: 'c'.repeat(64), approved_at: '2026-12-02T10:00:00', derived_from: 4 },
+    proposal: { id: 9, decision_id: 12, text: 'version = 1\n[agents.notes]\nprompt = "Hi​"\n' } },
+  drift: { approved: true, drift: [] },
+  agents: [{ name: 'implementer', source: 'builtin:worker', skills: true, mcp_servers: ['docs-db'], answers: 'schema',
+    lead_only: false, description: 'Implements‮ one task.' },
+    { name: 'prompt-optimizer', source: 'definition', skills: false, mcp_servers: [], answers: 'prose', lead_only: true,
+    description: 'Rewrites prompts.' }],
+  diff: { widens: ['adds notes (inline prompt)'], narrows: ['removes tester'], other: [] } };
+"""
+
+
+def test_the_profile_tab_shows_the_agent_roster_with_hidden_characters_escaped() -> None:
+    result = run_page(
+        ROSTER_REPLY
+        + """
+const reply = JSON.parse(JSON.stringify(PROFILE_REPLY));
+reply.status.proposal = { id: 3, decision_id: 5, text: 'summary = "x⁦"\\n', unpinned: [],
+  grants: { 'agent:claude:x': { path: '.claude/agents/x.md', sha256: 'd'.repeat(64), content: 'line one\\nhid​den' } } };
+reply.roster = ROSTER;
+const box = node('div');
+renderProfile(box, 'my-app', reply);
+const rows = box.querySelectorAll('tr').map(r => r.children.map(c => c.textContent));
+out({ text: box.textContent, rows, pres: box.querySelectorAll('pre').map(p => p.textContent) });
+"""
+    )
+    text = result["text"]
+    assert (
+        "Agents" in text and "(narrowed at once from #4)" in text and "Defaultimplementer" in text
+    )
+    assert result["rows"][1] == [
+        "implementer", "builtin:worker", "skills; mcp docs-db", "Implements⟨U+202E⟩ one task.",
+    ]  # fmt: skip
+    assert result["rows"][2][2] == "prose; lead-only"
+    assert "Roster proposal #9: waiting for decision #12" in text
+    assert "Widens: adds notes (inline prompt)\nNarrows: removes tester" in result["pres"]
+    assert any('prompt = "Hi⟨U+200B⟩"' in pre for pre in result["pres"])
+    # The profile's own grants escape them too, line breaks kept.
+    assert any("line one\nhid⟨U+200B⟩den" in pre for pre in result["pres"])
+    assert any('summary = "x⟨U+2066⟩"' in pre for pre in result["pres"])
+    assert "​" not in text and "‮" not in text and "Create the default roster" not in text
+
+
+def test_the_create_button_shows_the_roster_then_writes_it() -> None:
+    result = run_page(
+        ROSTER_REPLY
+        + """
+const confirmBox2 = $('confirmDialog');
+const reply = JSON.parse(JSON.stringify(PROFILE_REPLY));
+reply.roster = { ...ROSTER, agents: [], diff: null,
+  status: { ...ROSTER.status, state: 'none', approval: null, proposal: null, default: null } };
+const box = node('div');
+renderProfile(box, 'my-app', reply);
+const create = box.querySelectorAll('button').find(b => b.textContent === 'Create the default roster');
+replies.push({ preview: { text: 'version = 1\\n[agents.worker]\\nbuiltin = "worker"\\n', sha256: 'e'.repeat(64),
+  translated: [], left_out: ['.orch/roles/lead.md: a lead role'] } });
+await create.onclick();
+const shown = confirmBox2.querySelector('[data-text]').textContent;
+replies.push({ roster: 'approved' });
+await opened.at(-1).submit(formData(confirmBox2));
+out({ posted, shown });
+"""
+    )
+    assert [p["path"] for p in result["posted"]][:2] == [
+        "/api/projects/my-app/agents/init",
+        "/api/projects/my-app/agents/init",
+    ]
+    assert result["posted"][0]["body"] == {} and result["posted"][1]["body"] == {"sha256": "e" * 64}
+    assert '[agents.worker]\nbuiltin = "worker"' in result["shown"]
+    assert "left out: .orch/roles/lead.md" in result["shown"]

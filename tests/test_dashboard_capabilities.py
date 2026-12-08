@@ -14,7 +14,7 @@ from test_dashboard_providers import HARNESS, STATIC, page_functions
 NAMES = (
     "TIER_INFO", "el", "button", "avatar", "choices", "options", "provider", "providerLabel", "canRun",
     "isUsable", "pickProvider", "providerTitle", "unavailableText", "modelLabel", "modelOptions",
-    "providerChoices", "providerViews", "providersChanged", "providerHint", "inherited", "openAgentDialog", "renderSettings",
+    "providerChoices", "providerViews", "providersChanged", "providerHint", "inherited", "openAgentDialog", "spawnRoles", "HIDDEN_RE", "escapeHidden", "renderSettings",
     "defaultProviderBox", "setupSlot", "setupBusy", "bumpSetup", "inherits", "settingLabel",
     "renderSetup", "buildProviderControl", "setupRequest", "describe", "markOwn", "markExtras",
     "buildControl", "triValue", "triState", "onOff", "capabilityLabel", "capabilityItems",

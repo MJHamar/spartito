@@ -192,6 +192,8 @@ input.input.compact { width: 170px; background: var(--bg); color: var(--text); }
 #details pre { padding: 10px 12px; background: var(--code); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 #details h4 { margin: 10px 0 4px; font-size: 12.5px; }
 .profile-actions { display: flex; gap: 6px; margin-bottom: 6px; }
+#details .roster-table td:last-child { white-space: normal; }
+#confirmDialog [data-text] { white-space: pre-line; overflow-wrap: anywhere; }
 
 #log { flex: 1; min-height: 0; overflow: auto; padding: 24px; }
 .thread { max-width: 860px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
