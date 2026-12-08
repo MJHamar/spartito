@@ -1474,6 +1474,19 @@ Deviations and decisions taken while building it:
   profile grants; otherwise it is "other". `tools` compares listed names: a change from or to
   the source's default or a special value (`default`, `none`) is "other".
 - **A change with unknown keys** is always a proposal. Rendering drops comments.
+- **The decision's question** (after review) lists Widens, Narrows and Other in that order,
+  each with its count and cut on its own (`and N more`), and always names the agents that
+  gain MCP servers. The recommendation points to `project agents show` and the Profile tab,
+  which show the whole diff, and holds as much of it as fits. Only known keys and providers
+  are named; an unknown key is counted, and the project's values (a prompt file's path, a
+  model, tools that are not plain words) are quoted, on one line, with control and invisible
+  characters written out. A `definition` naming an unknown provider is an error of the file
+  (in phase 9 it was an unknown key).
+- **The owner's `rm`** starts from the approved roster, never from a lead's waiting
+  proposal; its derived approval supersedes the proposal and withdraws its decision.
+- **The private write checks again** in its last step, through the open `.orch`, that the
+  file it replaces still has the approved hash; an edit made meanwhile is kept, and the
+  narrowing is refused (try again).
 - **`project agents rm`** refuses what is not a narrowing (such as the `default` agent, which
   the checks refuse) and a roster without an approval.
 - **The interim line** goes after the project-authored text, as Spartito's own, so the cap

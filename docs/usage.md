@@ -203,7 +203,8 @@ spartito project agents rm NAME AGENT
     waiting proposal is shown with its diff and its entries. `--json` shows everything.
   - `agents lint NAME` checks the file: names (lowercase letters, digits, `-` and `_`;
     `lead`, `orchestrator` and `default` refused), exactly one prompt source per agent, the
-    keys and their values, control and invisible characters (only an inline `prompt` may hold
+    keys and their values (a `definition` naming a provider Spartito does not know is an
+    error), control and invisible characters (only an inline `prompt` may hold
     a tab or a line break), a prompt at most 8000 characters. It warns about keys this
     version does not know (their agents are not applied), a `builtin` role this machine does
     not have, and a profile's older `[roles.*]`. It exits with 1 on errors.
@@ -235,7 +236,10 @@ spartito project agents rm NAME AGENT
     approved profile grants) applies at once as a derived approval, with an info event in
     the lead's log; anything else (an added agent, a new prompt source, a new grant, a
     changed description, model, provider or `default`) is a proposal with the profile's three
-    options, whose question is the diff (`Widens: … Narrows: … Other: …`). What a narrowing
+    options, whose question is the diff (`Widens (N; MCP servers for …): … Narrows (N): … Other (N): …`,
+    each part cut on its own with `and N more`; the whole diff is in `agents show` and the
+    Profile tab). `rm` starts from the approved roster, so a lead's waiting proposal never
+    mixes in: the derived approval supersedes it. What a narrowing
     removed comes back only through a new approval.
 
 ### Providers

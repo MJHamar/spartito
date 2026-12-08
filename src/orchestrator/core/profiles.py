@@ -22,6 +22,7 @@ import errno
 import os
 import secrets
 import stat
+from collections.abc import Callable
 from typing import Any, Protocol
 
 from .. import config, decisions, discovery, git, profiles, roster
@@ -289,9 +290,13 @@ class PrivateFile:
         text: str,
         filename: str = profiles.FILENAME,
         create_only: bool = False,
+        replaces: Callable[[bytes], bool] | None = None,
     ) -> None:
         self.project, self.text = project, text
         self.filename, self.create_only = filename, create_only
+        # Whether the file found in place() may be replaced, given its content; refused
+        # otherwise (None: any file may).
+        self.replaces = replaces
         self.rel = f".orch/{filename}"
         self.dir_fd: int | None = None
         self.temp: str | None = None
@@ -365,6 +370,8 @@ class PrivateFile:
         if self._check_target():  # checked again: it may have changed since prepare
             if self.create_only:
                 raise self._refuse("exists: the repository's own file is never overwritten")
+            if self.replaces is not None and not self.replaces(self._current()):
+                raise self._refuse("changed meanwhile: it is left as it is; try again")
             self.backup = f".{self.filename.removesuffix('.toml')}-{secrets.token_hex(8)}.previous"
             os.link(self.filename, self.backup, src_dir_fd=self.dir_fd,
                     dst_dir_fd=self.dir_fd, follow_symlinks=False)  # fmt: skip
@@ -374,6 +381,13 @@ class PrivateFile:
         except IsADirectoryError:
             raise self._refuse("is a directory") from None
         self.temp, self.placed = None, True
+
+    def _current(self) -> bytes:
+        """The target's content (at most one byte past profiles.MAX_BYTES), read through the
+        open `.orch`, never through a link."""
+        fd = os.open(self.filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.dir_fd)
+        with os.fdopen(fd, "rb") as handle:
+            return handle.read(profiles.MAX_BYTES + 1)
 
     def undo(self) -> None:
         if not self.placed or self.dir_fd is None:

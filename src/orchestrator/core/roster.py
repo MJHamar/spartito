@@ -12,6 +12,7 @@ the command line, the dashboard or the answer to a proposal's decision. The orch
 from __future__ import annotations
 
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -350,7 +351,8 @@ def change_roster(
     """A change to the project's agent roster (propose_project_profile's `agents`, or the
     owner's `project agents rm` with `agent_id` None): each `{name: entry}` replaces the
     whole entry, `{name: None}` removes it, `"default"` sets the default agent. The base is
-    the waiting proposal, else the approved roster, else the file, else the default. The
+    the waiting proposal, else the approved roster, else the file, else the default (for the
+    owner always the approved roster: a derived approval supersedes the proposal). The
     result is rendered, checked like lint and pinned, then:
 
     - it **only narrows** the approved roster (roster.diff): it applies at once as a derived
@@ -366,6 +368,14 @@ def change_roster(
         raise OrchestratorError(f"you may only act within project '{proposer.project}'")
     waiting = profiles.proposal(orch.store, found.name, roster.TABLE)
     approval = roster.latest(orch.store, found.name)
+    if proposer is None:  # the owner: from what they approved, never from a lead's proposal
+        if approval is None:
+            raise OrchestratorError(
+                f"the agent roster of '{found.name}' has no approval: edit"
+                f" .orch/{roster.FILENAME} and approve it with"
+                f" `{config.CLI_NAME} project agents approve {found.name}`"
+            )
+        waiting = None
     if waiting is not None or approval is not None:
         base_row = waiting or approval
         assert base_row is not None
@@ -419,27 +429,21 @@ def change_roster(
         )
     sha = (file.sha256 or "")[:12]
     if approval is not None:
-        question = f"Change the agent roster of '{found.name}' (sha256 {sha})? {change.text()}"
+        prefix = f"Change the agent roster of '{found.name}' (sha256 {sha})? "
     else:
-        question = (
+        prefix = (
             f"Approve the agent roster proposed for '{found.name}' (sha256 {sha})? Against"
-            f" Spartito's default roles: {change.text()}"
+            " Spartito's default roles: "
         )
-    cli = config.CLI_NAME
-    recommendation = (
-        f"Read each entry's prompt and pins first: `{cli} project agents show {found.name}`."
-        " Commit shares the roster with everyone who clones the repository; private keeps it"
-        " in this checkout only."
-    )
-    if change.servers:
-        recommendation += f" {profiles.SERVER_RISK}"
+    question = prefix + change.summary(decisions.QUESTION_CHARS - len(prefix))
+    recommendation = _recommendation(found.name, change)
     decision_id, row, superseded = _open_proposal(
         orch,
         found,
         file,
         pins,
         proposer,
-        project_profiles._clip(" ".join(question.split()), decisions.QUESTION_CHARS),
+        project_profiles._clip(question, decisions.QUESTION_CHARS),
         recommendation,
     )
     return {
@@ -452,6 +456,40 @@ def change_roster(
         "not_found": pins.get("missing") or [],
         "superseded_decisions": superseded,
     }
+
+
+def _is_approved(approval: profiles.Approval) -> Callable[[bytes], bool]:
+    """Whether a roster file's content is the approved one (its canonical hash): what the
+    private write may replace when it moves the narrowed file into place."""
+
+    def check(raw: bytes) -> bool:
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return False
+        if len(raw) > profiles.MAX_BYTES:
+            return False
+        return roster.parse(text).sha256 == approval.sha256
+
+    return check
+
+
+def _recommendation(project: str, change: roster.Diff) -> str:
+    """A roster proposal's recommendation: where its whole diff and entries are shown,
+    SERVER_RISK when an agent gains a server, and as much of the whole diff as fits (the
+    question shows each part cut, with its count)."""
+    cli = config.CLI_NAME
+    text = (
+        f"The whole diff, each entry's prompt and its pins: `{cli} project agents show"
+        f" {project}` (or the lead's Profile tab). Commit shares the roster with everyone who"
+        " clones the repository; private keeps it in this checkout only."
+    )
+    if change.servers:
+        text += f" {profiles.SERVER_RISK}"
+    room = decisions.RECOMMENDATION_CHARS - len(text) - len(" Diff: ")
+    if room > 40:
+        text += " Diff: " + project_profiles._clip(change.text(), room)
+    return text
 
 
 def _derive(
@@ -471,7 +509,9 @@ def _derive(
     untouched = not current.exists or (current.valid and current.sha256 == approval.sha256)
     writer = None
     if not committed and untouched:
-        writer = project_profiles.PrivateFile(project, file.text or "", roster.FILENAME)
+        writer = project_profiles.PrivateFile(
+            project, file.text or "", roster.FILENAME, replaces=_is_approved(approval)
+        )
     try:
         if writer is not None:
             try:

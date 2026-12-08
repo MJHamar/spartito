@@ -260,7 +260,11 @@ orchestrator that proposed). A **profile proposal** (`propose_project_profile`) 
 rejects the proposal, and an approval for a commit adds to the lead's message the exact text
 a worker is to commit ([usage.md](usage.md#projects)). A **roster change** (its `agents`)
 that does not only narrow the approved roster is such a proposal too, asking
-`Change the agent roster of 'my-app' (sha256 …)? Widens: … Narrows: … Other: …`; one that
+`Change the agent roster of 'my-app' (sha256 …)? Widens (2; MCP servers for implementer docs-db): …; and 1 more. Narrows (1): …`:
+each part has its count and is cut on its own, the agents that gain MCP servers are always
+named, and the recommendation holds as much of the whole diff as fits and points to
+`spartito project agents show`, which shows all of it. Project text appears in it only as
+quoted data. One that
 only narrows opens no decision and leaves an info event in the proposer's log. A **profile drift** found at the start
 of a lead's turn (a changed profile file, a changed or vanished pinned MCP server entry or
 agent definition) opens one decision per new drift, without options, and is logged in that

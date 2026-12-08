@@ -34,6 +34,7 @@ from . import __version__, config, loadout, profiles, providers, roles, settings
 from .profiles import Approval, Check, File, Key
 from .providers import scan
 from .store import Store, now
+from .textfmt import escaped
 
 FILENAME = "agents.toml"
 TABLE = "project_rosters"
@@ -143,7 +144,7 @@ def _entry(check: Check, name: str, table: Any) -> None:
             "needs exactly one prompt source: builtin, definition, prompt or prompt_file"
             " (a definition may add builtin as its fallback)",
         )
-    known_providers = {"claude", "codex", "opencode", *providers.PROVIDERS}
+    known_providers = definition_providers()
     for name_, value in table.items():
         inner = (*key, name_)
         if name_ == "lead":
@@ -170,7 +171,9 @@ def _entry(check: Check, name: str, table: Any) -> None:
             for provider, definition in value.items():
                 where = (*inner, provider)
                 if provider not in known_providers:
-                    check.foreign(where)
+                    check.error(
+                        where, "is not a provider Spartito knows (claude, codex, opencode, …)"
+                    )
                     continue
                 check.take(where)
                 if not isinstance(definition, str) or not profiles.NAME_RE.match(definition):
@@ -819,16 +822,52 @@ def changed(base: dict[str, Any], changes: Any) -> dict[str, Any]:
     return data
 
 
+# A decision's diff shows each item at most ITEM_CHARS long, a project's value at most
+# QUOTED_CHARS, and the agents that gain MCP servers in at most SERVERS_CHARS.
+ITEM_CHARS, QUOTED_CHARS, SERVERS_CHARS = 160, 80, 200
+
+
+def _quoted(value: Any) -> str:
+    """A value the project wrote, as data: on one line, its control and invisible
+    characters written out (⟨U+XXXX⟩), cut, in quotes."""
+    text = escaped(" ".join(str(value).split())).replace('"', "'")
+    if len(text) > QUOTED_CHARS:
+        text = text[: QUOTED_CHARS - 1] + "…"
+    return f'"{text}"'
+
+
+def _word(value: Any) -> str:
+    """A name (an agent's, a server's, a role's): as it is when it is a plain word, else
+    quoted."""
+    text = str(value)
+    return text if profiles.NAME_RE.match(text) else _quoted(text)
+
+
+def _words(values: Any) -> str:
+    if values == ALL:
+        return ALL
+    if isinstance(values, list):
+        return ", ".join(_word(value) for value in values)
+    return _quoted(values)
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 @dataclass
 class Diff:
     """How a roster differs from another: what widens (an added agent, a new prompt
     source, a new grant), what narrows (`narrowing`, the derived approval's kinds) and
-    what else changed. `servers`: an entry gains an MCP server (SERVER_RISK)."""
+    what else changed. `servers`: an entry gains an MCP server (SERVER_RISK);
+    `server_grants`: which, as "<agent> <servers>". Every item is built from known keys,
+    agent and server names, and the project's values quoted (_quoted)."""
 
     widens: list[str] = field(default_factory=list)
     narrows: list[str] = field(default_factory=list)
     other: list[str] = field(default_factory=list)
     servers: bool = False
+    server_grants: list[str] = field(default_factory=list)
 
     @property
     def narrowing(self) -> bool:
@@ -839,17 +878,52 @@ class Diff:
     def empty(self) -> bool:
         return not (self.widens or self.narrows or self.other)
 
+    def _sections(self) -> list[tuple[str, list[str]]]:
+        found = (("Widens", self.widens), ("Narrows", self.narrows), ("Other", self.other))
+        return [(label, items) for label, items in found if items]
+
     def text(self) -> str:
-        parts = [
-            f"{label}: {'; '.join(items)}."
-            for label, items in (
-                ("Widens", self.widens),
-                ("Narrows", self.narrows),
-                ("Other", self.other),
-            )
-            if items
-        ]
+        """The whole diff."""
+        parts = [f"{label}: {'; '.join(items)}." for label, items in self._sections()]
         return " ".join(parts) or "No change."
+
+    def summary(self, limit: int) -> str:
+        """The diff in at most `limit` characters, for a decision's question: Widens first,
+        then Narrows, then Other, each with its count and cut on its own ("and N more");
+        the agents that gain MCP servers are always named."""
+        sections = [(label, [_clip(i, ITEM_CHARS) for i in items]) for label, items in
+                    self._sections()]  # fmt: skip
+        if not sections:
+            return "No change."
+        grants, servers = [], ""
+        for n, grant in enumerate(self.server_grants):
+            rest = len(self.server_grants) - n
+            if len("; ".join([*grants, grant])) > SERVERS_CHARS - 20:
+                grants.append(f"and {rest} more")
+                break
+            grants.append(grant)
+        if grants:
+            servers = "; MCP servers for " + "; ".join(grants)
+
+        def render(shown: list[int]) -> str:
+            parts = []
+            for (label, items), k in zip(sections, shown, strict=True):
+                head = f"{label} ({len(items)}{servers if label == 'Widens' else ''}): "
+                rest = len(items) - k
+                listed = "; ".join(items[:k])
+                if rest:
+                    listed += f"; and {rest} more" if k else f"{rest} not listed here"
+                parts.append(f"{head}{listed}.")
+            return " ".join(parts)
+
+        shown = [0] * len(sections)
+        for n, (_, items) in enumerate(sections):
+            while shown[n] < len(items):
+                shown[n] += 1
+                if len(render(shown)) > limit:
+                    shown[n] -= 1
+                    break
+        return _clip(render(shown), limit)
 
     def to_dict(self) -> dict[str, Any]:
         return {"widens": self.widens, "narrows": self.narrows, "other": self.other}
@@ -872,45 +946,57 @@ def _tools(value: Any) -> list[str] | None:
     return names
 
 
-def _shown(value: Any) -> str:
-    if isinstance(value, list):
-        return ", ".join(str(item) for item in value)
-    if isinstance(value, dict):
-        return ", ".join(f"{k} {v}" for k, v in value.items())
-    return str(value)
+def definition_providers() -> set[str]:
+    """The providers a `definition` may name: the supported ones and the plugins'."""
+    return {"claude", "codex", "opencode", *providers.PROVIDERS}
 
 
 def describe(table: dict[str, Any]) -> str:
-    """An entry's source and grants in a few words (a decision's diff)."""
+    """An entry's source and grants in a few words (a decision's diff): known keys and
+    providers only, the project's values quoted."""
     if DEFINITION in table and isinstance(table[DEFINITION], dict):
-        parts = [f"definition {_shown(table[DEFINITION])}, pinned"]
+        known = definition_providers()
+        named = [f"{p} {_word(v)}" for p, v in table[DEFINITION].items() if p in known]
+        parts = [f"definition {', '.join(named) or 'of no known provider'}, pinned"]
     elif BUILTIN in table:
-        parts = [f"builtin {table[BUILTIN]}"]
+        parts = [f"builtin {_word(table[BUILTIN])}"]
     elif PROMPT in table:
         parts = ["inline prompt"]
     elif PROMPT_FILE in table:
-        parts = [f"prompt file {table[PROMPT_FILE]}, pinned"]
+        parts = [f"prompt file {_quoted(table[PROMPT_FILE])}, pinned"]
     else:
         parts = ["no prompt source"]
     if table.get("skills") is True:
         parts.append("skills")
     if servers := _servers(table.get("mcp_servers", [])):
-        parts.append(f"MCP {_shown(servers)}")
+        parts.append(f"MCP {_words(servers)}")
     if table.get("tools") is not None:
-        parts.append(f"tools {_shown(table['tools'])}")
+        parts.append(f"tools {_tools_shown(table['tools'])}")
     if table.get("lead_only") is True:
         parts.append("lead-only")
     return "; ".join(parts)
 
 
+def _tools_shown(value: Any) -> str:
+    names = _tools(value)
+    return ", ".join(_word(n) for n in names) if names is not None else _quoted(_flat(value))
+
+
+def _flat(value: Any) -> str:
+    return ",".join(str(v) for v in value) if isinstance(value, list) else str(value)
+
+
 # Keys whose change is a new prompt source: it widens.
 SOURCE_KEYS = (BUILTIN, DEFINITION, "missing", PROMPT, PROMPT_FILE)
 _GRANT_KEYS = (*SOURCE_KEYS, "skills", "mcp_servers", "tools", "lead_only")
+# The other keys of an entry, shown with their value; an unknown key is only counted.
+_VALUE_KEYS = ("provider", "model", "effort", "output_schema", "worktree")
 
 
 def _entry_diff(
     name: str, old: dict[str, Any], new: dict[str, Any], granted: set[str] | None, found: Diff
 ) -> None:
+    name = _word(name)
     if any(old.get(key) != new.get(key) for key in SOURCE_KEYS):
         found.widens.append(f"{name} gets a new prompt source ({describe(new)})")
     if (old.get("skills") is True) != (new.get("skills") is True):
@@ -923,40 +1009,48 @@ def _entry_diff(
         if now_ == ALL:
             found.widens.append(f"{name} gets MCP all")
             found.servers = True
+            found.server_grants.append(f"{name} all")
         elif was == ALL:
             if granted is not None and set(now_) <= granted:
-                found.narrows.append(f"{name} MCP all -> {_shown(now_) or 'none'}")
+                found.narrows.append(f"{name} MCP all -> {_words(now_) or 'none'}")
             else:
-                found.other.append(f"{name} MCP all -> {_shown(now_)}")
+                found.other.append(f"{name} MCP all -> {_words(now_)}")
                 found.servers = True
+                found.server_grants.append(f"{name} {_words(now_)}")
         else:
             if added := [s for s in now_ if s not in was]:
-                found.widens.append(f"{name} gets MCP {_shown(added)}")
+                found.widens.append(f"{name} gets MCP {_words(added)}")
                 found.servers = True
+                found.server_grants.append(f"{name} {_words(added)}")
             if removed := [s for s in was if s not in now_]:
-                found.narrows.append(f"{name} loses MCP {_shown(removed)}")
+                found.narrows.append(f"{name} loses MCP {_words(removed)}")
     if old.get("tools") != new.get("tools"):
         before, after = _tools(old.get("tools")), _tools(new.get("tools"))
         if before is None or after is None:
-            found.other.append(f"{name} tools = {_shown(new.get('tools', 'its default'))}")
+            shown = _tools_shown(new["tools"]) if "tools" in new else "its default"
+            found.other.append(f"{name} tools = {shown}")
         else:
             if added := [t for t in after if t not in before]:
-                found.widens.append(f"{name} gets tools {_shown(added)}")
+                found.widens.append(f"{name} gets tools {', '.join(map(_word, added))}")
             if removed := [t for t in before if t not in after]:
-                found.narrows.append(f"{name} loses tools {_shown(removed)}")
+                found.narrows.append(f"{name} loses tools {', '.join(map(_word, removed))}")
     if (old.get("lead_only") is True) != (new.get("lead_only") is True):
         if new.get("lead_only") is True:
             found.narrows.append(f"{name} lead-only")
         else:
             found.widens.append(f"{name} no longer lead-only")
-    for key in sorted({*old, *new} - set(_GRANT_KEYS)):
+    if old.get("description") != new.get("description"):
+        found.other.append(f"{name} description changed")
+    for key in _VALUE_KEYS:
         if old.get(key) != new.get(key):
-            if key == "description":
-                found.other.append(f"{name} description changed")
-            elif key in new:
-                found.other.append(f"{name} {key} = {_shown(new[key])}")
+            if key in new:
+                found.other.append(f"{name} {key} = {_quoted(new[key])}")
             else:
                 found.other.append(f"{name} drops {key}")
+    known = {*_GRANT_KEYS, *_VALUE_KEYS, "description"}
+    unknown = sum(1 for key in {*old, *new} - known if old.get(key) != new.get(key))
+    if unknown:
+        found.other.append(f"{name}: {unknown} unknown key(s) changed")
 
 
 def diff(old: dict[str, Any], new: dict[str, Any], granted: set[str] | None = None) -> Diff:
@@ -968,16 +1062,21 @@ def diff(old: dict[str, Any], new: dict[str, Any], granted: set[str] | None = No
     after = new.get("agents") if isinstance(new.get("agents"), dict) else {}
     for name, table in after.items():
         if name not in before:
-            found.widens.append(f"adds {name} ({describe(table)})")
-            found.servers |= bool(_servers(table.get("mcp_servers", [])))
+            table = table if isinstance(table, dict) else {}
+            found.widens.append(f"adds {_word(name)} ({describe(table)})")
+            if servers := _servers(table.get("mcp_servers", [])):
+                found.servers = True
+                found.server_grants.append(f"{_word(name)} {_words(servers)}")
         else:
             _entry_diff(name, before[name], table, granted, found)
-    found.narrows += [f"removes {name}" for name in before if name not in after]
+    found.narrows += [f"removes {_word(name)}" for name in before if name not in after]
     if old.get("default", DEFAULT_AGENT) != new.get("default", DEFAULT_AGENT):
-        found.other.append(f"default = {new.get('default', DEFAULT_AGENT)}")
-    for key in sorted({*old, *new} - {"agents", "default"}):
-        if old.get(key) != new.get(key):
-            found.other.append(f"{key} = {_shown(new.get(key, '-'))}")
+        found.other.append(f"default = {_word(new.get('default', DEFAULT_AGENT))}")
+    if old.get("version") != new.get("version"):
+        found.other.append(f"version = {_quoted(new.get('version', '-'))}")
+    unknown = {*old, *new} - {"agents", "default", "version"}
+    if changed_ := sum(1 for key in unknown if old.get(key) != new.get(key)):
+        found.other.append(f"{changed_} unknown top-level key(s) changed")
     return found
 
 
