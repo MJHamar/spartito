@@ -855,19 +855,54 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _grants(grants: list[tuple[str, str | list[str]]], limit: int) -> str:
+    """The agents that gain MCP servers in about `limit` characters: every agent with its
+    count of new servers ("a (20)", "b (all)"), then as many of the servers' names as fit
+    ("a (20: one, two, …)"). Too many agents to name: their count and the servers' first."""
+    if not grants:
+        return ""
+    agents = [_clip(agent, QUOTED_CHARS) for agent, _ in grants]
+    counts = [ALL if servers == ALL else str(len(servers)) for _, servers in grants]
+    bases = [f"{agent} ({count})" for agent, count in zip(agents, counts, strict=True)]
+    if len("; ".join(bases)) > limit:
+        total = sum(len(servers) for _, servers in grants if servers != ALL)
+        alls = sum(1 for _, servers in grants if servers == ALL)
+        head = f"{len(grants)} agents, {total} servers" + (f", {alls} with all" if alls else "")
+        shown: list[str] = []
+        for n, base in enumerate(bases):
+            more = f"; and {len(bases) - n} more"
+            if len(f"{head}: {'; '.join([*shown, base])}{more}") > limit and shown:
+                return f"{head}: {'; '.join(shown)}{more}"
+            shown.append(base)
+        return f"{head}: {'; '.join(shown)}"
+    parts = list(bases)
+    for n, (_, servers) in enumerate(grants):
+        if servers == ALL:
+            continue
+        named: list[str] = []
+        for server in servers:
+            words = [*named, _clip(server, QUOTED_CHARS)]
+            tail = ", …" if len(words) < len(servers) else ""
+            trial = f"{agents[n]} ({counts[n]}: {', '.join(words)}{tail})"
+            if len("; ".join([*parts[:n], trial, *parts[n + 1 :]])) > limit:
+                break
+            named, parts[n] = words, trial
+    return "; ".join(parts)
+
+
 @dataclass
 class Diff:
     """How a roster differs from another: what widens (an added agent, a new prompt
     source, a new grant), what narrows (`narrowing`, the derived approval's kinds) and
     what else changed. `servers`: an entry gains an MCP server (SERVER_RISK);
-    `server_grants`: which, as "<agent> <servers>". Every item is built from known keys,
+    `server_grants`: which, as (agent, its new servers or "all"). Every item is built from known keys,
     agent and server names, and the project's values quoted (_quoted)."""
 
     widens: list[str] = field(default_factory=list)
     narrows: list[str] = field(default_factory=list)
     other: list[str] = field(default_factory=list)
     servers: bool = False
-    server_grants: list[str] = field(default_factory=list)
+    server_grants: list[tuple[str, str | list[str]]] = field(default_factory=list)
 
     @property
     def narrowing(self) -> bool:
@@ -896,15 +931,8 @@ class Diff:
                     self._sections()]  # fmt: skip
         if not sections:
             return "No change."
-        grants, servers = [], ""
-        for n, grant in enumerate(self.server_grants):
-            rest = len(self.server_grants) - n
-            if len("; ".join([*grants, grant])) > SERVERS_CHARS - 20:
-                grants.append(f"and {rest} more")
-                break
-            grants.append(grant)
-        if grants:
-            servers = "MCP servers for " + "; ".join(grants) + ". "
+        servers = _grants(self.server_grants, SERVERS_CHARS)
+        servers = f"MCP servers for {servers}. " if servers else ""
 
         def render(shown: list[int]) -> str:
             parts = []
@@ -1010,19 +1038,19 @@ def _entry_diff(
         if now_ == ALL:
             found.widens.append(f"{name} gets MCP all")
             found.servers = True
-            found.server_grants.append(f"{name} all")
+            found.server_grants.append((name, ALL))
         elif was == ALL:
             if granted is not None and set(now_) <= granted:
                 found.narrows.append(f"{name} MCP all -> {_words(now_) or 'none'}")
             else:  # servers the profile may not grant: a widening
                 found.widens.append(f"{name} MCP all -> {_words(now_)}")
                 found.servers = True
-                found.server_grants.append(f"{name} {_words(now_)}")
+                found.server_grants.append((name, [_word(s) for s in now_]))
         else:
             if added := [s for s in now_ if s not in was]:
                 found.widens.append(f"{name} gets MCP {_words(added)}")
                 found.servers = True
-                found.server_grants.append(f"{name} {_words(added)}")
+                found.server_grants.append((name, [_word(s) for s in added]))
             if removed := [s for s in was if s not in now_]:
                 found.narrows.append(f"{name} loses MCP {_words(removed)}")
     if old.get("tools") != new.get("tools"):
@@ -1067,7 +1095,8 @@ def diff(old: dict[str, Any], new: dict[str, Any], granted: set[str] | None = No
             found.widens.append(f"adds {_word(name)} ({describe(table)})")
             if servers := _servers(table.get("mcp_servers", [])):
                 found.servers = True
-                found.server_grants.append(f"{_word(name)} {_words(servers)}")
+                grant = ALL if servers == ALL else [_word(s) for s in servers]
+                found.server_grants.append((_word(name), grant))
         else:
             _entry_diff(name, before[name], table, granted, found)
     found.narrows += [f"removes {_word(name)}" for name in before if name not in after]
