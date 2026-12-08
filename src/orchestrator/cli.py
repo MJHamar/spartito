@@ -1147,11 +1147,23 @@ def agents_show(
             f"proposal:  #{status.proposal.id} sha256 {status.proposal.sha256}, waiting for"
             f" decision #{status.proposal.decision_id}"
         )
+        change = o.roster_proposal_diff(project)
+        if change is not None:
+            for label, items in change.to_dict().items():
+                for item in items:
+                    typer.echo(visible(f"  {label}: {item}"))
+        proposed = status.proposal.data.get("agents") or {}
+        for name in rosters.order(status.proposal.text) or list(proposed):
+            if (agent is None or name == agent) and isinstance(proposed.get(name), dict):
+                entry = rosters.Entry.of(name, proposed[name])
+                for line in entry_lines(entry, status.proposal):
+                    typer.echo(f"  {line}")
     if agent is None and history:
         typer.echo("history:")
         for row in history:
             when = row.approved_at or row.created_at
-            typer.echo(f"  #{row.id} {row.state:<10} {when}  sha256 {row.sha256[:12]}")
+            derived = f"  derived from #{row.derived_from}" if row.derived_from else ""
+            typer.echo(f"  #{row.id} {row.state:<10} {when}  sha256 {row.sha256[:12]}{derived}")
 
 
 @agents_app.command("lint")
@@ -1255,6 +1267,31 @@ def agents_approve(
     except OrchestratorError as exc:
         raise fail(exc) from None
     typer.echo(f"approved {project}  sha256 {file.sha256}  (roster: {status.state})")
+
+
+@agents_app.command("rm")
+def agents_rm(
+    project: str,
+    agent: Annotated[str, typer.Argument(help="The agent to remove from the roster.")],
+) -> None:
+    """Remove an agent from the project's approved agent roster. It only narrows what the
+    owner approved, so it applies at once (a derived approval): the file is written when
+    the roster is kept private, and a committed roster's approved copy applies until the
+    change is committed. Running agents keep what they were created with. The owner's
+    alone: refused in an agent's turn and in a `{cli} chat` session."""
+    o = owner_only("project agents rm")
+    try:
+        reply = o.remove_roster_agent(project, agent)
+    except OrchestratorError as exc:
+        raise fail(escaped(str(exc))) from None
+    typer.echo(
+        f"removed {visible(agent)} from the agent roster of {project}"
+        f" (derived approval #{reply['applied']}, sha256 {reply['sha256']})"
+    )
+    typer.echo(visible(reply["next"].split("\n\n", 1)[0]))
+    if "\n\n" in reply["next"]:
+        for line in reply["next"].split("\n\n", 1)[1].strip("`\n").splitlines():
+            typer.echo(f"  | {visible(line)}")
 
 
 @agents_app.command("revoke")

@@ -25,14 +25,15 @@ from __future__ import annotations
 import json
 import time
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import config, loadout, profiles, providers, roles, settings
+from . import __version__, config, loadout, profiles, providers, roles, settings
 from .profiles import Approval, Check, File, Key
 from .providers import scan
-from .store import Store
+from .store import Store, now
 
 FILENAME = "agents.toml"
 TABLE = "project_rosters"
@@ -577,6 +578,7 @@ class Status:
                     "sha256": approval.sha256,
                     "approved_at": approval.approved_at,
                     "version": approval.version,
+                    "derived_from": approval.derived_from,
                     "pins": {
                         key: {"path": pin.get("path"), "sha256": pin.get("sha256")}
                         for key, pin in (approval.pinned.get("entries") or {}).items()
@@ -700,6 +702,310 @@ def revoke(store: Store, project: str) -> Approval | None:
     revoked = profiles.revoke(store, project, TABLE)
     forget()
     return revoked
+
+
+def derive(
+    store: Store,
+    project: str,
+    file: File,
+    pins: dict[str, Any],
+    derived_from: int,
+    during: Callable[[], None] | None = None,
+) -> tuple[Approval, list[int]]:
+    """A **derived approval**: a roster that only narrows the approval `derived_from`
+    (`diff(...).narrowing`) made the approval that counts at once, with `pins` taken from
+    that approval (derived_pins), superseding the waiting proposals, in one transaction.
+    `during`: called inside it once the rows are written (writing the file); what it raises
+    rolls it back. The new approval and the decisions of the superseded proposals (to
+    withdraw). Raises ValueError when `derived_from` no longer counts or the file has
+    errors."""
+    if not file.valid or file.data is None or file.sha256 is None:
+        raise ValueError("the agent roster has errors: " + "; ".join(file.errors))
+    stamp = now()
+    with store.transaction() as conn:
+        current = conn.execute(
+            f"SELECT id FROM {TABLE} WHERE project = ? AND state = ? ORDER BY id DESC LIMIT 1",
+            (project, profiles.ROW_APPROVED),
+        ).fetchone()
+        if current is None or current["id"] != derived_from:
+            raise ValueError("the agent roster's approval changed meanwhile: try again")
+        older = conn.execute(
+            f"SELECT decision_id FROM {TABLE} WHERE project = ? AND state = ?",
+            (project, profiles.ROW_PROPOSED),
+        ).fetchall()
+        conn.execute(
+            f"UPDATE {TABLE} SET state = ? WHERE project = ? AND state = ?",
+            (profiles.ROW_SUPERSEDED, project, profiles.ROW_PROPOSED),
+        )
+        conn.execute(
+            f"UPDATE {TABLE} SET state = ?, revoked_at = ? WHERE project = ? AND state = ?",
+            (profiles.ROW_REVOKED, stamp, project, profiles.ROW_APPROVED),
+        )
+        cursor = conn.execute(
+            f"INSERT INTO {TABLE} (project, state, content, sha256, text, pins, known_keys,"
+            " version, created_at, approved_at, derived_from)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                project,
+                profiles.ROW_APPROVED,
+                profiles.canonical(file.data).decode("utf-8"),
+                file.sha256,
+                file.text,
+                json.dumps(pins, sort_keys=True, ensure_ascii=False),
+                json.dumps(file.known),
+                __version__,
+                stamp,
+                stamp,
+                derived_from,
+            ),
+        )
+        approved = profiles._row(conn, cursor.lastrowid, TABLE)
+        if during is not None:
+            during()
+    forget()
+    return approved, [r["decision_id"] for r in older if r["decision_id"] is not None]
+
+
+def root_of(store: Store, approval: Approval) -> Approval:
+    """The approval the owner said yes to that a chain of derived approvals narrows."""
+    seen = {approval.id}
+    while approval.derived_from is not None:
+        with store.connection() as conn:
+            row = conn.execute(
+                f"SELECT * FROM {TABLE} WHERE id = ?", (approval.derived_from,)
+            ).fetchone()
+        if row is None or row["id"] in seen:
+            break
+        approval = Approval.from_row(row)
+        seen.add(approval.id)
+    return approval
+
+
+# -- a lead's changes: the new roster, its diff, narrowing ----------------------------
+
+
+def changed(base: dict[str, Any], changes: Any) -> dict[str, Any]:
+    """`base` with a lead's `changes` (propose_project_profile's `agents`): `{name: entry}`
+    replaces the whole entry (no deep merge) or adds it at the end, `{name: None}` removes
+    it, `"default"` sets the default agent (None drops it). Raises ValueError for changes
+    that are not of that form."""
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError(
+            'agents must be {name: entry, or null to remove}, with "default": an agent\'s name'
+        )
+    data = json.loads(json.dumps(base))
+    agents = data.get("agents")
+    if not isinstance(agents, dict):
+        agents = data["agents"] = {}
+    for name, entry in changes.items():
+        if not isinstance(name, str):
+            raise ValueError("an agent's name must be a string")
+        if name == "default":
+            if entry is None:
+                data.pop("default", None)
+            elif isinstance(entry, str):
+                data["default"] = entry
+            else:
+                raise ValueError('"default" must name an agent of the roster')
+        elif entry is None:
+            if name not in agents:
+                raise ValueError(f"there is no agent {name!r} in the roster to remove")
+            del agents[name]
+        elif isinstance(entry, dict):
+            agents[name] = entry
+        else:
+            raise ValueError(f"the entry of {name!r} must be a table (an object), or null")
+    data.setdefault("version", SCHEMA_VERSION)
+    return data
+
+
+@dataclass
+class Diff:
+    """How a roster differs from another: what widens (an added agent, a new prompt
+    source, a new grant), what narrows (`narrowing`, the derived approval's kinds) and
+    what else changed. `servers`: an entry gains an MCP server (SERVER_RISK)."""
+
+    widens: list[str] = field(default_factory=list)
+    narrows: list[str] = field(default_factory=list)
+    other: list[str] = field(default_factory=list)
+    servers: bool = False
+
+    @property
+    def narrowing(self) -> bool:
+        """Whether it only narrows: nothing widens and nothing else changes."""
+        return not self.widens and not self.other
+
+    @property
+    def empty(self) -> bool:
+        return not (self.widens or self.narrows or self.other)
+
+    def text(self) -> str:
+        parts = [
+            f"{label}: {'; '.join(items)}."
+            for label, items in (
+                ("Widens", self.widens),
+                ("Narrows", self.narrows),
+                ("Other", self.other),
+            )
+            if items
+        ]
+        return " ".join(parts) or "No change."
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"widens": self.widens, "narrows": self.narrows, "other": self.other}
+
+
+def _servers(value: Any) -> str | list[str]:
+    if value == ALL:
+        return ALL
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def _tools(value: Any) -> list[str] | None:
+    """A listed `tools` as its names; None for none given or a special value."""
+    try:
+        names = loadout._items(value, "tools") if value is not None else None
+    except loadout.LoadoutError:
+        return None
+    if names is None or any(name.lower() in ("default", "none") for name in names):
+        return None
+    return names
+
+
+def _shown(value: Any) -> str:
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
+    if isinstance(value, dict):
+        return ", ".join(f"{k} {v}" for k, v in value.items())
+    return str(value)
+
+
+def describe(table: dict[str, Any]) -> str:
+    """An entry's source and grants in a few words (a decision's diff)."""
+    if DEFINITION in table and isinstance(table[DEFINITION], dict):
+        parts = [f"definition {_shown(table[DEFINITION])}, pinned"]
+    elif BUILTIN in table:
+        parts = [f"builtin {table[BUILTIN]}"]
+    elif PROMPT in table:
+        parts = ["inline prompt"]
+    elif PROMPT_FILE in table:
+        parts = [f"prompt file {table[PROMPT_FILE]}, pinned"]
+    else:
+        parts = ["no prompt source"]
+    if table.get("skills") is True:
+        parts.append("skills")
+    if servers := _servers(table.get("mcp_servers", [])):
+        parts.append(f"MCP {_shown(servers)}")
+    if table.get("tools") is not None:
+        parts.append(f"tools {_shown(table['tools'])}")
+    if table.get("lead_only") is True:
+        parts.append("lead-only")
+    return "; ".join(parts)
+
+
+# Keys whose change is a new prompt source: it widens.
+SOURCE_KEYS = (BUILTIN, DEFINITION, "missing", PROMPT, PROMPT_FILE)
+_GRANT_KEYS = (*SOURCE_KEYS, "skills", "mcp_servers", "tools", "lead_only")
+
+
+def _entry_diff(
+    name: str, old: dict[str, Any], new: dict[str, Any], granted: set[str] | None, found: Diff
+) -> None:
+    if any(old.get(key) != new.get(key) for key in SOURCE_KEYS):
+        found.widens.append(f"{name} gets a new prompt source ({describe(new)})")
+    if (old.get("skills") is True) != (new.get("skills") is True):
+        if new.get("skills") is True:
+            found.widens.append(f"{name} gets skills")
+        else:
+            found.narrows.append(f"{name} loses skills")
+    was, now_ = _servers(old.get("mcp_servers", [])), _servers(new.get("mcp_servers", []))
+    if was != now_:
+        if now_ == ALL:
+            found.widens.append(f"{name} gets MCP all")
+            found.servers = True
+        elif was == ALL:
+            if granted is not None and set(now_) <= granted:
+                found.narrows.append(f"{name} MCP all -> {_shown(now_) or 'none'}")
+            else:
+                found.other.append(f"{name} MCP all -> {_shown(now_)}")
+                found.servers = True
+        else:
+            if added := [s for s in now_ if s not in was]:
+                found.widens.append(f"{name} gets MCP {_shown(added)}")
+                found.servers = True
+            if removed := [s for s in was if s not in now_]:
+                found.narrows.append(f"{name} loses MCP {_shown(removed)}")
+    if old.get("tools") != new.get("tools"):
+        before, after = _tools(old.get("tools")), _tools(new.get("tools"))
+        if before is None or after is None:
+            found.other.append(f"{name} tools = {_shown(new.get('tools', 'its default'))}")
+        else:
+            if added := [t for t in after if t not in before]:
+                found.widens.append(f"{name} gets tools {_shown(added)}")
+            if removed := [t for t in before if t not in after]:
+                found.narrows.append(f"{name} loses tools {_shown(removed)}")
+    if (old.get("lead_only") is True) != (new.get("lead_only") is True):
+        if new.get("lead_only") is True:
+            found.narrows.append(f"{name} lead-only")
+        else:
+            found.widens.append(f"{name} no longer lead-only")
+    for key in sorted({*old, *new} - set(_GRANT_KEYS)):
+        if old.get(key) != new.get(key):
+            if key == "description":
+                found.other.append(f"{name} description changed")
+            elif key in new:
+                found.other.append(f"{name} {key} = {_shown(new[key])}")
+            else:
+                found.other.append(f"{name} drops {key}")
+
+
+def diff(old: dict[str, Any], new: dict[str, Any], granted: set[str] | None = None) -> Diff:
+    """How roster `new` differs from `old` (both checked). `granted`: the MCP servers the
+    approved profile grants, for "all" to a list (a narrowing only when the list is a subset
+    of them); None: not known, so such a change is not a narrowing."""
+    found = Diff()
+    before = old.get("agents") if isinstance(old.get("agents"), dict) else {}
+    after = new.get("agents") if isinstance(new.get("agents"), dict) else {}
+    for name, table in after.items():
+        if name not in before:
+            found.widens.append(f"adds {name} ({describe(table)})")
+            found.servers |= bool(_servers(table.get("mcp_servers", [])))
+        else:
+            _entry_diff(name, before[name], table, granted, found)
+    found.narrows += [f"removes {name}" for name in before if name not in after]
+    if old.get("default", DEFAULT_AGENT) != new.get("default", DEFAULT_AGENT):
+        found.other.append(f"default = {new.get('default', DEFAULT_AGENT)}")
+    for key in sorted({*old, *new} - {"agents", "default"}):
+        if old.get(key) != new.get(key):
+            found.other.append(f"{key} = {_shown(new.get(key, '-'))}")
+    return found
+
+
+def derived_pins(approved: dict[str, Any], fresh: dict[str, Any]) -> dict[str, Any] | None:
+    """The pins of a derived approval: the approved pins of each definition and prompt file
+    the narrowed roster still names (`fresh`: its pins taken now, for which keys it names),
+    never the content found now, which the owner did not approve; None when it names one
+    the approval does not pin or list as not found (then it is no narrowing)."""
+    entries = approved.get("entries") or {}
+    missing = set(approved.get("missing") or [])
+    kept: dict[str, Any] = {}
+    still_missing = []
+    for key, pin in (fresh.get("entries") or {}).items():
+        if key in entries:
+            kept[key] = {**entries[key], "agents": pin.get("agents", [])}
+        elif key in missing:
+            still_missing.append(key)
+        else:
+            return None
+    for key in fresh.get("missing") or []:
+        if key in entries:  # pinned by the approval, not found now: the approved pin stays
+            kept[key] = entries[key]
+            continue
+        if key not in missing:
+            return None
+        still_missing.append(key)
+    pins = {key: value for key, value in approved.items() if key not in ("entries", "missing")}
+    return {**pins, "entries": kept, "missing": sorted(still_missing)}
 
 
 # -- by a project's path, per process ------------------------------------------------

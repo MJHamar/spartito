@@ -151,12 +151,17 @@ def get_project_profile(project: str) -> dict[str, Any]:
 
 
 @server.tool(structured_output=False)
-def propose_project_profile(project: str, toml: str) -> dict[str, Any]:
+def propose_project_profile(
+    project: str, toml: str | None = None, agents: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Propose a profile (.orch/project.toml's text) to the owner as a decision; the answer
-    approves or rejects it. Leads: own project only."""
+    approves or rejects it. Or `agents`: roster changes {name: entry|null, "default": name};
+    narrowing ones apply at once. Leads: own project only."""
     orch = _orch()
     access = Caller.from_env(orch)
     caller = access.agent()
+    if (toml is None) == (agents is None):
+        raise OrchestratorError("give exactly one of toml (the profile) and agents (the roster)")
     if caller is None:
         raise OrchestratorError(
             "this session talks to the user directly: show them the profile and let them"
@@ -165,6 +170,9 @@ def propose_project_profile(project: str, toml: str) -> dict[str, Any]:
     name = access.project(project)
     if caller.project and not orch.is_lead(caller):
         raise OrchestratorError("only the orchestrator or the project's lead proposes a profile")
+    if agents is not None:
+        reply = orch.change_roster(name, agents, caller.id)
+        return reply if reply.get("narrowing") else {**reply, "next": DECISION_NEXT}
     return {**orch.propose_profile(name, toml, caller.id), "next": DECISION_NEXT}
 
 
@@ -830,6 +838,9 @@ _without_titles("delete_board_item")
 _without_titles("sync_board")
 _without_titles("get_project_profile")
 _without_titles("propose_project_profile")
+# Optional, each as its plain type: the listing is sent in every turn.
+_listed = server._tool_manager.get_tool("propose_project_profile").parameters["properties"]
+_listed["toml"], _listed["agents"] = {"type": "string"}, {"type": "object"}
 
 
 @server.tool(structured_output=False)

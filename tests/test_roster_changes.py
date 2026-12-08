@@ -1,0 +1,422 @@
+"""Leads manage the agent roster (docs/project-environments-design.md, §14, phase 10):
+`propose_project_profile`'s `agents`, the diff decision, narrowing applied at once as a
+derived approval, the file's mode, `project agents rm`. Fake CLIs only."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+from test_discovery import commit, put
+from test_project_mcp import DOCS_DB, REMOTE, mcp_json
+from test_roster import OPTIMIZER, SERVED_PROFILE, WORKED, lead_of, run_cli
+
+from orchestrator import decisions, discovery, mcp_server, profiles, roster
+from orchestrator.models import Agent
+from orchestrator.service import Orchestrator, OrchestratorError
+
+AGENTS_TOML = ".orch/agents.toml"
+
+
+def init(orch: Orchestrator, project: str) -> roster.Status:
+    generated = orch.generate_roster(project)
+    return orch.init_roster(project, roster.parse(generated.text).sha256 or "")
+
+
+@pytest.fixture
+def lead(orch: Orchestrator, project: str, monkeypatch: pytest.MonkeyPatch) -> Agent:
+    """The project's lead, in its turn (a run of its own), with the default roster approved
+    and kept private (written untracked by init)."""
+    init(orch, project)
+    agent = lead_of(orch, project)
+    orch.store.add_run(agent.id, "the user asks for a roster change")
+    monkeypatch.setenv("ORCH_AGENT_ID", agent.id)
+    return agent
+
+
+@pytest.fixture
+def worked(orch: Orchestrator, repo: Path, project: str, monkeypatch: pytest.MonkeyPatch) -> str:
+    """test_roster's: the worked example approved, beside a profile granting docs-db and
+    remote-docs, and the prompt-optimizer definition committed."""
+    monkeypatch.setenv("DOCS_DB_URL", "postgres://db.example.com/docs")
+    monkeypatch.setenv("DOCS_TOKEN", "Bearer not-a-secret")
+    put(repo, ".claude/agents/prompt-optimizer.md", OPTIMIZER)
+    mcp_json(repo, {"docs-db": DOCS_DB, "remote-docs": REMOTE})
+    commit(repo, "agents")
+    put(repo, ".orch/project.toml", SERVED_PROFILE)
+    orch.approve_profile(project)
+    put(repo, AGENTS_TOML, WORKED)
+    assert orch.approve_roster(project).state == "approved"
+    return project
+
+
+def change(project: str, agents: dict) -> dict:
+    return mcp_server.propose_project_profile(project, agents=agents)
+
+
+def open_decisions(orch: Orchestrator) -> list[int]:
+    return [d.id for d in decisions.listing(orch.store)]
+
+
+def agents_of(status: roster.Status) -> list[str]:
+    return [entry.name for entry in status.entries()]
+
+
+# -- widening needs the owner ------------------------------------------------------------
+
+
+def test_a_leads_widening_never_applies_without_the_owner(
+    orch: Orchestrator, repo: Path, project: str, lead: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = orch.roster_status(project)
+    reply = change(project, {"worker": {"builtin": "worker", "skills": True}})
+    assert reply["narrowing"] is False and reply["proposal"] and reply["decision_id"]
+    assert reply["diff"]["widens"] == ["worker gets skills"]
+    assert "next" in reply
+    status = orch.roster_status(project)
+    assert status.state == "approved" and status.approval.id == before.approval.id
+    assert status.entry("worker").skills is False
+    assert "skills" not in (repo / AGENTS_TOML).read_text()
+    # The lead (an agent's turn) cannot answer it, on the command line either.
+    result = run_cli("decide", str(reply["decision_id"]), "2")
+    assert result.exit_code == 1 and "the owner's" in result.output
+    assert orch.roster_status(project).entry("worker").skills is False
+    # The owner's answer approves it.
+    monkeypatch.delenv("ORCH_AGENT_ID")
+    monkeypatch.setattr(Orchestrator, "send", lambda self, *a, **k: type("R", (), {"id": 1})())
+    answered = orch.answer_decision(reply["decision_id"], "2")
+    assert answered["roster"] == "approved"
+    assert orch.roster_status(project).entry("worker").skills is True
+
+
+def test_a_narrowing_cannot_smuggle_in_a_widening(
+    orch: Orchestrator, repo: Path, project: str, lead: Agent
+) -> None:
+    before = orch.roster_status(project).approval
+    reply = change(project, {"tester": None, "worker": {"builtin": "worker", "skills": True}})
+    assert reply["narrowing"] is False and reply["decision_id"]
+    assert reply["diff"] == {
+        "widens": ["worker gets skills"], "narrows": ["removes tester"], "other": [],
+    }  # fmt: skip
+    status = orch.roster_status(project)
+    assert status.approval.id == before.id and "tester" in agents_of(status)
+    question = decisions.get(orch.store, reply["decision_id"]).question
+    assert question.startswith(f"Change the agent roster of '{project}' (sha256 ")
+    assert "Widens: worker gets skills. Narrows: removes tester." in question
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"builtin": "worker", "prompt": "x"},  # a second prompt source: refused by the checks
+        {"builtin": "worker", "description": "new words"},  # other
+        {"builtin": "worker", "model": "opus"},  # other
+        {"builtin": "worker", "lead_only": False, "tools": "Bash"},  # a tools list: other
+        {"prompt": "You are the worker."},  # a new prompt source
+    ],
+)
+def test_what_is_not_a_narrowing(
+    orch: Orchestrator, project: str, lead: Agent, entry: dict
+) -> None:
+    before = orch.roster_status(project).approval
+    try:
+        reply = change(project, {"worker": entry})
+    except Exception as exc:
+        assert "errors" in str(exc)
+        return
+    assert reply["narrowing"] is False and reply["decision_id"]
+    assert orch.roster_status(project).approval.id == before.id
+
+
+def test_a_new_default_or_agent_is_a_proposal(
+    orch: Orchestrator, project: str, lead: Agent
+) -> None:
+    reply = change(project, {"default": "tester"})
+    assert reply["narrowing"] is False and reply["diff"]["other"] == ["default = tester"]
+    reply = change(project, {"notes": {"prompt": "Take notes.", "mcp_servers": ["docs-db"]}})
+    assert reply["narrowing"] is False
+    assert reply["diff"]["widens"] == ["adds notes (inline prompt; MCP docs-db)"]
+    recommendation = decisions.get(orch.store, reply["decision_id"]).recommendation or ""
+    assert "project agents show" in recommendation and profiles.SERVER_RISK in recommendation
+
+
+# -- narrowing at once ------------------------------------------------------------------------
+
+
+def test_a_narrowing_applies_at_once_as_a_derived_approval(
+    orch: Orchestrator, repo: Path, project: str, lead: Agent
+) -> None:
+    before = orch.roster_status(project).approval
+    asked = open_decisions(orch)
+    reply = change(project, {"tester": None})
+    assert reply["narrowing"] is True and reply["decision_id"] is None
+    assert reply["applied"] and reply["derived_from"] == before.id
+    assert reply["diff"] == {"widens": [], "narrows": ["removes tester"], "other": []}
+    assert open_decisions(orch) == asked  # no decision
+    status = orch.roster_status(project)
+    assert status.state == "approved" and status.approval.derived_from == before.id
+    assert "tester" not in agents_of(status)
+    assert "[agents.tester]" not in (repo / AGENTS_TOML).read_text()  # private: written
+    assert "Spartito wrote .orch/agents.toml" in reply["next"]
+    events = orch.store.events(lead.id)
+    assert any("narrowed at once" in e.text and "removes tester" in e.text for e in events)
+    result = run_cli("project", "agents", "show", project)
+    assert f"derived from #{before.id}" in result.output
+
+
+def test_each_kind_of_narrowing(
+    orch: Orchestrator, repo: Path, worked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lead = lead_of(orch, worked)
+    monkeypatch.setenv("ORCH_AGENT_ID", lead.id)
+    status = orch.roster_status(worked)
+    table = lambda name: dict(status.roster["agents"][name])  # noqa: E731
+    implementer = {**table("implementer"), "mcp_servers": [], "lead_only": True}
+    reviewer = {k: v for k, v in table("reviewer").items() if k != "skills"}
+    notes = {**table("release-notes"), "tools": "Bash,Read"}
+    reply = change(
+        worked,
+        {"planner": None, "implementer": implementer, "reviewer": reviewer,
+         "release-notes": notes},
+    )  # fmt: skip
+    assert reply["narrowing"] is True, reply["diff"]
+    assert sorted(reply["diff"]["narrows"]) == sorted([
+        "removes planner", "implementer loses MCP docs-db", "implementer lead-only",
+        "reviewer loses skills", "release-notes loses tools Edit, Glob, Grep",
+    ])  # fmt: skip
+    after = orch.roster_status(worked)
+    assert after.entry("implementer").lead_only and not after.entry("reviewer").skills
+
+
+def test_all_to_a_list_narrows_only_within_the_granted_servers(
+    orch: Orchestrator, repo: Path, worked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(repo, AGENTS_TOML, WORKED.replace('mcp_servers = ["docs-db"]', 'mcp_servers = "all"'))
+    orch.approve_roster(worked)
+    lead = lead_of(orch, worked)
+    monkeypatch.setenv("ORCH_AGENT_ID", lead.id)
+    entry = dict(orch.roster_status(worked).roster["agents"]["implementer"])
+    reply = change(worked, {"implementer": {**entry, "mcp_servers": ["elsewhere"]}})
+    assert reply["narrowing"] is False and reply["diff"]["other"]
+    reply = change(worked, {"implementer": {**entry, "mcp_servers": ["remote-docs"]}})
+    assert reply["narrowing"] is True
+    assert reply["diff"]["narrows"] == ["implementer MCP all -> remote-docs"]
+
+
+def test_a_derived_approval_keeps_the_approved_pins(
+    orch: Orchestrator, repo: Path, worked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pinned = orch.roster_status(worked).approval.pinned["entries"]
+    key = "agent:claude:prompt-optimizer"
+    put(repo, ".claude/agents/prompt-optimizer.md", "---\nname: prompt-optimizer\n---\nNew.\n")
+    lead = lead_of(orch, worked)
+    monkeypatch.setenv("ORCH_AGENT_ID", lead.id)
+    reply = change(worked, {"planner": None})
+    assert reply["narrowing"] is True
+    now = orch.roster_status(worked).approval.pinned["entries"][key]
+    assert now["sha256"] == pinned[key]["sha256"] and now["content"] == pinned[key]["content"]
+
+
+def test_a_committed_roster_waits_for_a_commit_and_raises_no_drift_decision(
+    orch: Orchestrator, repo: Path, project: str, lead: Agent
+) -> None:
+    commit(repo, "roster")
+    text = (repo / AGENTS_TOML).read_text()
+    reply = change(project, {"planner": None})
+    assert reply["narrowing"] is True
+    assert (repo / AGENTS_TOML).read_text() == text  # a committed file is never written
+    assert "commit it" in reply["next"] and "```toml" in reply["next"]
+    status = orch.roster_status(project)
+    assert status.state == "drift" and "planner" not in agents_of(status)
+    found = orch.project(project)
+    assert discovery.roster_lead_turn_check(orch.store, lead, found) is None
+    # The worker's commit of exactly that text: approved.
+    toml = reply["next"].split("```toml\n", 1)[1].split("\n```", 1)[0] + "\n"
+    put(repo, AGENTS_TOML, toml)
+    assert orch.roster_status(project).state == "approved"
+
+
+def test_the_commit_answer_is_followed_by_derived_approvals(
+    orch: Orchestrator, repo: Path, project: str, lead: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The file is untracked, but the approval was answered "approve and commit": the
+    narrowing waits for the commit too."""
+    proposed = change(project, {"worker": {"builtin": "worker", "skills": True}})
+    monkeypatch.setattr(Orchestrator, "send", lambda self, *a, **k: type("R", (), {"id": 1})())
+    monkeypatch.delenv("ORCH_AGENT_ID")
+    orch.answer_decision(proposed["decision_id"], "1")
+    monkeypatch.setenv("ORCH_AGENT_ID", lead.id)
+    text = (repo / AGENTS_TOML).read_text()
+    reply = change(project, {"planner": None})
+    assert reply["narrowing"] is True and "commit it" in reply["next"]
+    assert (repo / AGENTS_TOML).read_text() == text
+    reply = change(project, {"tester": None})  # derived from a derived one: still committed
+    assert "commit it" in reply["next"]
+
+
+def test_a_private_file_with_changes_of_its_own_is_left_alone(
+    orch: Orchestrator, repo: Path, project: str, lead: Agent
+) -> None:
+    edited = (
+        repo / AGENTS_TOML
+    ).read_text() + '\n# the owner\'s note\n[agents.extra]\nbuiltin = "worker"\n'
+    put(repo, AGENTS_TOML, edited)
+    reply = change(project, {"planner": None})
+    assert reply["narrowing"] is True and "changes of its own" in reply["next"]
+    assert (repo / AGENTS_TOML).read_text() == edited
+
+
+def test_removed_grants_come_back_only_through_a_new_approval(
+    orch: Orchestrator, project: str, lead: Agent
+) -> None:
+    assert change(project, {"tester": None})["narrowing"] is True
+    reply = change(project, {"tester": {"builtin": "tester"}})
+    assert reply["narrowing"] is False and reply["diff"]["widens"] == [
+        "adds tester (builtin tester)"
+    ]
+    assert "tester" not in agents_of(orch.roster_status(project))
+
+
+def test_the_base_is_the_waiting_proposal(orch: Orchestrator, project: str, lead: Agent) -> None:
+    first = change(project, {"notes": {"prompt": "Take notes."}})
+    second = change(project, {"tester": None})  # on top of the proposal: it still adds notes
+    assert second["narrowing"] is False and second["superseded_decisions"] == [first["decision_id"]]
+    assert second["diff"]["widens"] == ["adds notes (inline prompt)"]
+    assert decisions.get(orch.store, first["decision_id"]).state != decisions.OPEN
+    # Dropping the addition again leaves a narrowing of the approval: applied at once, and
+    # the waiting proposal is withdrawn.
+    third = change(project, {"notes": None})
+    assert third["narrowing"] is True and third["superseded_decisions"] == [second["decision_id"]]
+    status = orch.roster_status(project)
+    assert status.proposal is None and "tester" not in agents_of(status)
+
+
+def test_without_an_approval_every_change_is_a_proposal(
+    orch: Orchestrator, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent = lead_of(orch, project)
+    monkeypatch.setenv("ORCH_AGENT_ID", agent.id)
+    reply = change(project, {"tester": None})
+    assert reply["narrowing"] is False and reply["decision_id"]
+    question = decisions.get(orch.store, reply["decision_id"]).question
+    assert "Against Spartito's default roles: Narrows: removes tester." in question
+    assert orch.roster_status(project).state == "proposed"
+
+
+def test_the_question_is_cut_to_its_limit(orch: Orchestrator, project: str, lead: Agent) -> None:
+    many = {f"agent-{n:02d}-{'x' * 40}": {"prompt": "Work."} for n in range(20)}
+    reply = change(project, many)
+    question = decisions.get(orch.store, reply["decision_id"]).question
+    assert len(question) <= decisions.QUESTION_CHARS and question.endswith("…")
+
+
+@pytest.mark.parametrize(
+    ("agents", "error"),
+    [
+        ({"worker": None}, "must name an agent|no 'worker' agent"),
+        ({"ghost": None}, "no agent 'ghost'"),
+        ({"Worker": {"builtin": "worker"}}, "lowercase"),
+        ({"x": "worker"}, "must be a table"),
+        ({"default": 3}, "default"),
+        ({}, "agents must be"),
+        ({"x": {"prompt": 1.5}}, "cannot be applied|errors"),
+        ({"tester": {"builtin": "tester"}}, "leaves the agent roster as it is"),
+    ],
+)
+def test_what_a_change_refuses(
+    orch: Orchestrator, project: str, lead: Agent, agents: dict, error: str
+) -> None:
+    with pytest.raises(Exception, match=error):
+        change(project, agents)
+
+
+def test_exactly_one_of_toml_and_agents(orch: Orchestrator, project: str, lead: Agent) -> None:
+    with pytest.raises(Exception, match="exactly one"):
+        mcp_server.propose_project_profile(project)
+    with pytest.raises(Exception, match="exactly one"):
+        mcp_server.propose_project_profile(project, toml="version = 1\n", agents={"tester": None})
+
+
+def test_a_worker_and_another_projects_lead_cannot_change_it(
+    orch: Orchestrator, project: str, lead: Agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = orch.create_agent(project, name="w", role="worker", worktree=False)
+    monkeypatch.setenv("ORCH_AGENT_ID", worker.id)
+    with pytest.raises(Exception, match="only the orchestrator or the project's lead"):
+        change(project, {"tester": None})
+    assert "tester" in agents_of(orch.roster_status(project))
+
+
+# -- the owner's rm -------------------------------------------------------------------------
+
+
+def test_project_agents_rm(
+    orch: Orchestrator, repo: Path, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ORCH_AGENT_ID", raising=False)
+    result = run_cli("project", "agents", "rm", project, "tester")
+    assert result.exit_code == 1 and "no approval" in result.output
+    init(orch, project)
+    result = run_cli("project", "agents", "rm", project, "tester")
+    assert result.exit_code == 0, result.output
+    assert "removed tester" in result.output and "derived approval" in result.output
+    assert "tester" not in agents_of(orch.roster_status(project))
+    assert "[agents.tester]" not in (repo / AGENTS_TOML).read_text()
+    assert run_cli("project", "agents", "rm", project, "worker").exit_code == 1  # the default
+    assert run_cli("project", "agents", "rm", project, "ghost").exit_code == 1
+    boss = lead_of(orch, project)
+    monkeypatch.setenv("ORCH_AGENT_ID", boss.id)
+    result = run_cli("project", "agents", "rm", project, "planner")
+    assert result.exit_code == 1 and "the owner's" in result.output
+    assert "planner" in agents_of(orch.roster_status(project))
+
+
+def test_the_facade_rm_refuses_what_does_not_narrow(
+    orch: Orchestrator, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    init(orch, project)
+    with pytest.raises(OrchestratorError, match="does not only narrow"):
+        orch.change_roster(project, {"worker": {"builtin": "worker", "skills": True}})
+
+
+# -- the domain -------------------------------------------------------------------------------
+
+
+def test_the_diff_and_derived_pins() -> None:
+    old = roster.default_data()
+    new = roster.changed(old, {"tester": None, "default": "planner"})
+    found = roster.diff(old, new)
+    assert found.narrows == ["removes tester"] and found.other == ["default = planner"]
+    assert not found.narrowing
+    approved = {"entries": {"prompt:.orch/a.md": {"sha256": "1", "content": "A"}}, "missing": []}
+    fresh = {"entries": {"prompt:.orch/a.md": {"sha256": "2", "content": "B", "agents": ["a"]}}}
+    assert roster.derived_pins(approved, fresh)["entries"]["prompt:.orch/a.md"]["content"] == "A"
+    assert roster.derived_pins(approved, {"entries": {"prompt:.orch/b.md": {}}}) is None
+
+
+def test_the_tool_schema_lists_both_as_optional() -> None:
+    tool = mcp_server.server._tool_manager.get_tool("propose_project_profile")
+    assert tool.parameters["required"] == ["project"]
+    assert tool.parameters["properties"]["agents"] == {"type": "object"}
+
+
+def test_git_tracking_decides_the_mode_before_the_answer(
+    orch: Orchestrator, repo: Path, project: str, lead: Agent
+) -> None:
+    subprocess.run(["git", "-C", str(repo), "add", "-f", AGENTS_TOML], check=True)
+    reply = change(project, {"planner": None})
+    assert "commit it" in reply["next"]
+
+
+def test_a_profile_mcp_grant_is_what_all_narrows_to(
+    orch: Orchestrator, repo: Path, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("DOCS_DB_URL", "postgres://db.example.com/docs")
+    mcp_json(repo, {"docs-db": DOCS_DB, "remote-docs": REMOTE})
+    commit(repo, "servers")
+    put(repo, ".orch/project.toml", SERVED_PROFILE)
+    orch.approve_profile(project)
+    from orchestrator.core import roster as core_roster
+
+    assert core_roster.granted_servers(orch, project) == {"docs-db", "remote-docs"}

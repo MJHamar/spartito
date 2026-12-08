@@ -58,6 +58,10 @@ LEAD_EXTRA_CHARS["update_board_item"] = 122
 # The agent roster: spawn_agent's `role` defaults to "" (the roster's default agent), not
 # "worker" (-6).
 LEAD_EXTRA_CHARS["spawn_agent"] -= 6
+# Leads manage the roster: propose_project_profile's `agents` and its words, `toml` optional
+# (120; the design allows about 170).
+LEAD_EXTRA_BUDGET += 120
+LEAD_EXTRA_CHARS["propose_project_profile"] += 120
 # Master's add_project and ask_project_lead as listed (560 + 712): only the orchestrator gets
 # them since the provider choice (they always refused other agents). Taken off master's
 # listing, not off what is new: the budget above still limits what every agent pays.

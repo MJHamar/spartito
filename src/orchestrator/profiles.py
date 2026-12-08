@@ -619,6 +619,9 @@ class Approval:
     revoked_at: str | None = None
     decision_id: int | None = None
     drift_seen: str | None = None  # JSON list: the drift last reported (discovery.py)
+    # An agent roster's derived approval (roster.derive): the approval it narrows. Only
+    # project_rosters has the column; NULL for every other row.
+    derived_from: int | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Approval:
