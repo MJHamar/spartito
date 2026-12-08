@@ -890,7 +890,8 @@ class Diff:
     def summary(self, limit: int) -> str:
         """The diff in at most `limit` characters, for a decision's question: Widens first,
         then Narrows, then Other, each with its count and cut on its own ("and N more");
-        the agents that gain MCP servers are always named."""
+        the agents that gain MCP servers are always named, in a part of their own ahead of
+        every section."""
         sections = [(label, [_clip(i, ITEM_CHARS) for i in items]) for label, items in
                     self._sections()]  # fmt: skip
         if not sections:
@@ -903,18 +904,18 @@ class Diff:
                 break
             grants.append(grant)
         if grants:
-            servers = "; MCP servers for " + "; ".join(grants)
+            servers = "MCP servers for " + "; ".join(grants) + ". "
 
         def render(shown: list[int]) -> str:
             parts = []
             for (label, items), k in zip(sections, shown, strict=True):
-                head = f"{label} ({len(items)}{servers if label == 'Widens' else ''}): "
+                head = f"{label} ({len(items)}): "
                 rest = len(items) - k
                 listed = "; ".join(items[:k])
                 if rest:
                     listed += f"; and {rest} more" if k else f"{rest} not listed here"
                 parts.append(f"{head}{listed}.")
-            return " ".join(parts)
+            return servers + " ".join(parts)
 
         shown = [0] * len(sections)
         for n, (_, items) in enumerate(sections):
@@ -1013,8 +1014,8 @@ def _entry_diff(
         elif was == ALL:
             if granted is not None and set(now_) <= granted:
                 found.narrows.append(f"{name} MCP all -> {_words(now_) or 'none'}")
-            else:
-                found.other.append(f"{name} MCP all -> {_words(now_)}")
+            else:  # servers the profile may not grant: a widening
+                found.widens.append(f"{name} MCP all -> {_words(now_)}")
                 found.servers = True
                 found.server_grants.append(f"{name} {_words(now_)}")
         else:

@@ -370,8 +370,15 @@ class PrivateFile:
         if self._check_target():  # checked again: it may have changed since prepare
             if self.create_only:
                 raise self._refuse("exists: the repository's own file is never overwritten")
-            if self.replaces is not None and not self.replaces(self._current()):
-                raise self._refuse("changed meanwhile: it is left as it is; try again")
+            if self.replaces is not None:
+                try:  # removed or swapped for a link since the lstat
+                    current = self._current()
+                except OSError:
+                    raise self._refuse(
+                        "changed meanwhile: it is left as it is; try again"
+                    ) from None
+                if not self.replaces(current):
+                    raise self._refuse("changed meanwhile: it is left as it is; try again")
             self.backup = f".{self.filename.removesuffix('.toml')}-{secrets.token_hex(8)}.previous"
             os.link(self.filename, self.backup, src_dir_fd=self.dir_fd,
                     dst_dir_fd=self.dir_fd, follow_symlinks=False)  # fmt: skip

@@ -236,7 +236,7 @@ spartito project agents rm NAME AGENT
     approved profile grants) applies at once as a derived approval, with an info event in
     the lead's log; anything else (an added agent, a new prompt source, a new grant, a
     changed description, model, provider or `default`) is a proposal with the profile's three
-    options, whose question is the diff (`Widens (N; MCP servers for …): … Narrows (N): … Other (N): …`,
+    options, whose question is the diff (`MCP servers for …. Widens (N): … Narrows (N): … Other (N): …`,
     each part cut on its own with `and N more`; the whole diff is in `agents show` and the
     Profile tab). `rm` starts from the approved roster, so a lead's waiting proposal never
     mixes in: the derived approval supersedes it. What a narrowing
