@@ -203,7 +203,7 @@ def create_agent(
     Under the project's agent roster (roster.py) `role` names an agent of the roster (None:
     its `default`), whose resolved entry is stored on the agent the same way: its prompt
     source and grants hold for the agent's life. A `lead_only` agent is started only by the
-    project's lead or the owner (`granter` None).
+    project's lead or the owner (`granter` None, outside a `chat` session).
 
     `branch`: the worktree's branch instead of `orch/<agent id>` (check_branch)."""
     project = orch.project(project_name)
@@ -213,7 +213,7 @@ def create_agent(
     except KeyError as exc:
         raise OrchestratorError(str(exc.args[0])) from None
     lead_only = role_def.binding is not None and role_def.binding.lead_only
-    if lead_only and granter is not None and not _leads(orch, granter, project):
+    if lead_only and not _may_start_lead_only(orch, granter, project):
         raise OrchestratorError(
             f"agent '{role}' of project '{project.name}' is started by the project's lead"
             " only: ask the project's lead (`ask_project_lead`)"
@@ -311,9 +311,13 @@ def create_agent(
     return agent
 
 
-def _leads(orch: Facade, agent: Agent, project: Project) -> bool:
-    """Whether `agent` leads `project` (a lead_only roster agent's starter)."""
-    return agent.project == project.name and orch.is_lead(agent)
+def _may_start_lead_only(orch: Facade, granter: Agent | None, project: Project) -> bool:
+    """Whether `granter` may start a lead_only roster agent of `project`: the project's lead,
+    or the owner (None) in their own shell, not the `chat` session's model (config.in_chat),
+    which has no ORCH_AGENT_ID either."""
+    if granter is None:
+        return not config.in_chat()
+    return granter.project == project.name and orch.is_lead(granter)
 
 
 def _noted(agent: Agent, note: str | None) -> Agent:

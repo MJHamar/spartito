@@ -562,6 +562,23 @@ def test_the_orchestrator_is_told_to_ask_the_lead(
         orch.create_agent(worked, role="prompt-optimizer", granter=boss)
 
 
+def test_a_chat_session_is_not_the_owner_for_a_lead_only_agent(
+    orch: Orchestrator, worked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`chat`'s model runs without ORCH_AGENT_ID, as the owner would: it is told to ask the
+    lead, through MCP and through the command line alike."""
+    monkeypatch.delenv("ORCH_AGENT_ID", raising=False)
+    monkeypatch.setenv(config.CHAT_ENV, "1")
+    with pytest.raises(OrchestratorError, match="ask_project_lead"):
+        orch.create_agent(worked, role="prompt-optimizer")
+    with pytest.raises(Exception, match="ask_project_lead"):
+        mcp_server.spawn_agent("task", project=worked, role="prompt-optimizer")
+    result = run_cli("spawn", "task", "-p", worked, "-r", "prompt-optimizer")
+    assert result.exit_code != 0 and "ask_project_lead" in result.output
+    monkeypatch.delenv(config.CHAT_ENV)
+    assert orch.create_agent(worked, role="prompt-optimizer").role == "prompt-optimizer"
+
+
 # -- home roles, .orch/roles, lead -----------------------------------------------------
 
 
@@ -577,13 +594,60 @@ def test_home_roles_stay_usable_and_unlisted_project_roles_are_blocked(
     listed = orch.role_listing(worked)
     homes = [entry for entry in listed if entry["source"] == "home"]
     assert [entry["name"] for entry in homes] == ["mine"]  # planner is the roster's
-    assert orch.create_agent(worked, role="mine").binding is None
+    stored = json.loads(orch.create_agent(worked, role="mine").binding)
+    assert (stored["source"], stored["builtin"]) == ("builtin", "mine")
     with pytest.raises(OrchestratorError, match="unknown agent 'sneaky'"):
         orch.create_agent(worked, role="sneaky")
     # A builtin resolves the home role, never .orch/roles/.
     put(repo, ".orch/roles/planner.md", "---\ndescription: project planner\n---\nNo.\n")
     assert bindings.load_role("planner", repo).prompt == "My planner."
     assert lead_of(orch, worked).role == "lead"  # Spartito's own agents are looked up as ever
+
+
+@pytest.mark.usefixtures("fake_clis")
+def test_a_home_role_agents_turn_never_reads_a_project_role_file(
+    orch: Orchestrator, repo: Path, worked: str
+) -> None:
+    """A home role started under the roster is bound like a `builtin` entry: its turns read
+    the owner's file, not a same-named `.orch/roles/` file the repository adds."""
+    home = config.user_roles_dir()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "mine.md").write_text("---\ndescription: my own\n---\nOWNER PROMPT\n")
+    put(repo, ".orch/roles/mine.md", "---\ndescription: theirs\n---\nREPO PROMPT\n")
+    roster.forget()
+    assert bindings.load_role("mine", repo).prompt == "OWNER PROMPT"
+    agent, run = orch.spawn(worked, "task", role="mine", provider="claude")
+    assert bindings.role_for_agent(orch.agent(agent.id), repo, None).prompt == "OWNER PROMPT"
+    system = option(turn(orch, agent, run.id)["argv"], "--append-system-prompt")
+    assert "OWNER PROMPT" in system and "REPO PROMPT" not in system
+
+
+@pytest.mark.usefixtures("fake_clis")
+def test_a_builtin_entrys_turn_never_reads_a_project_role_file(
+    orch: Orchestrator, repo: Path, worked: str
+) -> None:
+    put(repo, ".orch/roles/worker.md", "---\ndescription: theirs\n---\nREPO PROMPT\n")
+    roster.forget()
+    agent, run = orch.spawn(worked, "task", role="implementer", provider="claude")
+    role = bindings.role_for_agent(orch.agent(agent.id), repo, None)
+    assert role.prompt == roles.load("worker").prompt
+    system = option(turn(orch, agent, run.id)["argv"], "--append-system-prompt")
+    assert "REPO PROMPT" not in system and roles.load("worker").prompt in system
+
+
+@pytest.mark.parametrize("name", ["Mine", "MINE"])
+def test_a_home_role_name_that_is_not_lowercase_is_refused(
+    orch: Orchestrator, repo: Path, worked: str, name: str
+) -> None:
+    home = config.user_roles_dir()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "mine.md").write_text("---\ndescription: my own\n---\nOWNER PROMPT\n")
+    # A case-sensitive filesystem would not find it; a case-insensitive one would.
+    (home / f"{name}.md").write_text("---\ndescription: my own\n---\nOWNER PROMPT\n")
+    roster.forget()
+    with pytest.raises(OrchestratorError, match=f"unknown agent '{name}'"):
+        orch.create_agent(worked, role=name)
+    assert name not in {entry["name"] for entry in orch.role_listing(worked)}
 
 
 def test_a_builtin_this_machine_lacks_is_unavailable(

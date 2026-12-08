@@ -747,7 +747,10 @@ def home_roles() -> list[str]:
     """The owner's own roles (`~/.orchestrator/roles/*.md`)."""
     folder = config.user_roles_dir()
     try:
-        return sorted(path.stem for path in folder.glob("*.md")) if folder.is_dir() else []
+        if not folder.is_dir():
+            return []
+        found = (path.stem for path in folder.glob("*.md"))
+        return sorted(name for name in found if profiles.SLOT_RE.match(name))
     except OSError:
         return []
 

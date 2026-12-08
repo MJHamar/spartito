@@ -289,10 +289,9 @@ def state_label(view: dict) -> tuple[str, str | None]:
     return text, STATUS_COLORS.get(status)
 
 
-# Set in the environment of `chat`'s Claude Code, so the commands its model runs through Bash
-# (pre-approved: `Bash(spartito *)`, and without ORCH_AGENT_ID, so they count as the owner's)
-# can be told apart where only the owner in their own shell may act.
-CHAT_ENV = "ORCH_CHAT_SESSION"
+# The `chat` session's marker (config.CHAT_ENV): its model's commands run through Bash
+# (pre-approved: `Bash(spartito *)`) without ORCH_AGENT_ID.
+CHAT_ENV = config.CHAT_ENV
 
 
 def mcp_config() -> str:

@@ -50,6 +50,17 @@ def turn_env() -> dict[str, str]:
     return env
 
 
+# Set in the environment of `chat`'s Claude Code, so the commands its model runs through Bash
+# and its MCP tools (without ORCH_AGENT_ID, so they would count as the owner's) can be told
+# apart where only the owner in their own shell may act.
+CHAT_ENV = "ORCH_CHAT_SESSION"
+
+
+def in_chat() -> bool:
+    """Whether this process runs for a `chat` session's model (CHAT_ENV)."""
+    return bool(os.environ.get(CHAT_ENV))
+
+
 def db_path() -> Path:
     return home() / "orch.db"
 

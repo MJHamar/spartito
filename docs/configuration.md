@@ -673,14 +673,15 @@ on OpenCode it allows them, as `opencode_user_config = true` does anyway); `mcp_
 those, on Claude; a server the profile does not grant is never given); `tools` (the loadout's
 syntax); `provider`, `model`, `effort` (defaults for new agents, as a role's); `output_schema`;
 `worktree`; `lead_only` (`true`: only the project's lead, or you on the command line, starts
-it; others are told to ask the lead). An entry grants nothing it does not name: a `prompt`,
+it, not the model of a `spartito chat` session; others are told to ask the lead). An entry grants nothing it does not name: a `prompt`,
 `prompt_file` or `definition` entry without `skills` gets `slash_commands = false` and
 `mcp = strict`, and a `builtin` entry without grants runs exactly as its role.
 
 Under a roster that applies (`approved`, `drift`, `reapprove`):
 
 - **Which agents exist** is the roster, plus your home roles (`~/.orchestrator/roles/`) that
-  it does not shadow, listed as `home` without project grants. A packaged role it omits and
+  it does not shadow, listed as `home` without project grants (lowercase names only; an
+  agent of one keeps reading it from there, never from `.orch/roles/`). A packaged role it omits and
   an unlisted `.orch/roles/<name>.md` cannot be started: a project-authored prompt runs only
   once pinned, through `prompt_file`. `lead` and `orchestrator` are looked up as always.
 - **The prompt** comes from the entry, so the roster supersedes `.orch/roles/` as a lookup

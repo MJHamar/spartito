@@ -468,6 +468,22 @@ def home_role(name: str) -> Role | None:
         return None
 
 
+def _home_entry(name: str, found: roster.Status) -> Role:
+    """The owner's home role `name` under the project's roster, bound like a `builtin`
+    entry (stored on the agent), so that its turns resolve it through roster.spartito_role
+    (home or packaged), never through `.orch/roles/`. A name that is not lowercase is
+    refused before the lookup (a case-insensitive filesystem would match it). Raises
+    KeyError."""
+    if not profiles.SLOT_RE.match(name) or home_role(name) is None:
+        raise _unknown(name, found)
+    assert found.approval is not None
+    binding = Binding(slot=name, source=roster.BUILTIN, builtin=name,
+                      approval=found.approval.sha256)  # fmt: skip
+    role = entry_role(binding)
+    role.source = f"home role '{name}' (outside the agent roster)"
+    return role
+
+
 def _unknown(name: str, found: roster.Status) -> KeyError:
     names = [entry.name for entry in found.entries()]
     hint = ""
@@ -643,10 +659,7 @@ def load_role(name: str, project_path: str | Path | None = None, *, mapped: bool
     if found is not None and found.approval is not None:
         entry = found.entry(name)
         if entry is None:
-            own = home_role(name)
-            if own is None:
-                raise _unknown(name, found)
-            return own
+            return _home_entry(name, found)
         return entry_role(Binding.of_entry(entry, found.approval))
     found_slot = mapping(project_path, name) if mapped and project_path else None
     if found_slot is None:
