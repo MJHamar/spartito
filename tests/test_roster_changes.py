@@ -420,3 +420,32 @@ def test_a_profile_mcp_grant_is_what_all_narrows_to(
     from orchestrator.core import roster as core_roster
 
     assert core_roster.granted_servers(orch, project) == {"docs-db", "remote-docs"}
+
+
+# -- the lead's section -----------------------------------------------------------------------
+
+
+def test_the_lead_section_says_when_no_roster_applies(
+    orch: Orchestrator, repo: Path, project: str
+) -> None:
+    from orchestrator import lead_env
+
+    put(repo, ".orch/project.toml", 'version = 1\nsummary = "' + "s" * 590 + '"\n')
+    orch.approve_profile(project)
+    status = profiles.status(orch.store, project, repo)
+    agents = roster.safe_status(orch.store, project, repo)
+    assert agents.state == "none"
+    text = lead_env.section(status, [], "main", agents)
+    assert lead_env.NO_ROSTER in text and "`propose_project_profile` with `agents`" in text
+    # After the project-authored text, never cut, within the cap.
+    assert text.index(lead_env.CLOSING) < text.index(lead_env.NO_ROSTER)
+    assert len(text) <= lead_env.SECTION_CHARS
+    environment = "\n".join(f'  "x{n}{"y" * 250}",' for n in range(40))
+    put(repo, ".orch/project.toml", f"version = 1\n[environment]\nrules = [\n{environment}\n]\n")
+    orch.approve_profile(project)
+    status = profiles.status(orch.store, project, repo)
+    text = lead_env.section(status, [], "main", agents)
+    assert lead_env.NO_ROSTER in text and len(text) <= lead_env.SECTION_CHARS
+    init(orch, project)  # an approved roster: no such line
+    agents = roster.safe_status(orch.store, project, repo)
+    assert lead_env.NO_ROSTER not in lead_env.section(status, [], "main", agents)
