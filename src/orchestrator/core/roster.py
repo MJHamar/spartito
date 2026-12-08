@@ -1,0 +1,278 @@
+"""The project's agent roster for the interfaces (roster.py has the file, its checks, its
+states and the default; bindings.py what an entry resolves into; discovery.py its pins and
+drift): its status, lint, review and approval, revocation, drift, `init` and the roster
+`add_project` writes.
+
+Approving, revoking and `init` are the owner's alone, as for the profile (core/profiles.py):
+the command line, the dashboard or the answer to a proposal's decision. The orchestrator's
+`add_project` only proposes: it writes the default roster and opens a decision, whose answer
+(core/profiles.answer_proposal) approves or rejects it.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from .. import bindings, config, decisions, discovery, profiles, providers, roster
+from ..errors import OrchestratorError
+from ..models import Agent, Project
+from ..store import Store
+from . import profiles as project_profiles
+
+# How add_project treats the roster: OWNER writes the default when the repository has none
+# and approves it; PROPOSE writes it and opens a proposal decision for the proposer; None
+# writes nothing (the facade's default: a caller that is neither).
+OWNER, PROPOSE = "owner", "propose"
+
+
+class Facade(Protocol):
+    store: Store
+
+    def project(self, name: str) -> Project: ...
+
+    def agent(self, agent_id: str) -> Agent: ...
+
+
+def roster_status(orch: Facade, project: str) -> roster.Status:
+    """The project's agent roster: state, the file, the approval that counts and what
+    applies. Never raises for what the roster holds (state `unavailable`)."""
+    found = orch.project(project)
+    return roster.safe_status(orch.store, found.name, found.path)
+
+
+def lint_roster(orch: Facade, project: str) -> tuple[profiles.File, list[str]]:
+    """The roster file, read from the main checkout and checked, and the warnings: unknown
+    keys, a `builtin` role this machine lacks, the profile's older `[roles.*]`."""
+    found = orch.project(project)
+    file = roster.read(found.path)
+    try:
+        profile = profiles.status(orch.store, found.name, found.path).profile
+    except Exception:
+        profile = None
+    return file, roster.warnings(file, profile)
+
+
+def review_roster(orch: Facade, project: str) -> tuple[profiles.File, dict[str, Any] | None]:
+    """What an approval shows the owner: the roster file, checked, and the pins of the
+    definitions and prompt files it names, taken once; None for a file that cannot be
+    approved. Pass both to approve_roster, which approves exactly these or refuses."""
+    found = orch.project(project)
+    file = roster.read(found.path)
+    if not file.valid or file.data is None:
+        return file, None
+    return file, discovery.roster_pins(file.data, found.path)
+
+
+def approve_roster(
+    orch: Facade, project: str, sha256: str | None = None, pins: dict[str, Any] | None = None
+) -> roster.Status:
+    """Approve the roster file as it is now, revoking the approval before. `sha256` and
+    `pins`: the hash and the pins the owner was shown (review_roster); refused when the file
+    no longer has that hash or a pinned definition or prompt file changed since, and the
+    shown pins are the ones recorded. Without `pins` they are taken now. An approval of the
+    same hash and pins that counts already is kept as it is."""
+    found = orch.project(project)
+    file = roster.read(found.path)
+    if not file.exists:
+        raise OrchestratorError(f"project '{found.name}' has no agent roster ({file.path})")
+    if not file.valid or file.data is None:
+        raise OrchestratorError(
+            f"the agent roster of '{found.name}' has errors: {'; '.join(file.errors)}"
+        )
+    if sha256 is not None and sha256 != file.sha256:
+        raise OrchestratorError(
+            f"the agent roster of '{found.name}' changed since it was shown"
+            f" (sha256 {file.sha256}); check it again"
+        )
+    fresh = discovery.roster_pins(file.data, found.path)
+    if pins is None:
+        pins = fresh
+    elif (shown := discovery.pin_hashes(pins)) != (now_ := discovery.pin_hashes(fresh)):
+        changed = sorted(k for k in {*shown, *now_} if shown.get(k, "-") != now_.get(k, "-"))
+        raise OrchestratorError(
+            f"a prompt of the agent roster of '{found.name}' changed since it was shown"
+            f" ({', '.join(changed)}): show it again"
+        )
+    if hidden := profiles.hidden_in_grants(pins):
+        raise OrchestratorError(
+            f"a prompt of the agent roster of '{found.name}' holds characters that cannot be"
+            " shown, so it cannot be approved: " + "; ".join(hidden)
+        )
+    current = roster.latest(orch.store, found.name)
+    if (
+        current is None
+        or current.sha256 != file.sha256
+        or current.known != set(file.known)
+        or discovery.pin_hashes(current.pinned) != discovery.pin_hashes(pins)
+    ):
+        roster.approve(orch.store, found.name, file, pins)
+        discovery.settle_roster(orch.store, found)
+    return roster.safe_status(orch.store, found.name, found.path)
+
+
+def revoke_roster(orch: Facade, project: str) -> profiles.Approval:
+    """Revoke the roster's approval that counts; refused when there is none. The interim
+    roster applies again."""
+    found = orch.project(project)
+    revoked = roster.revoke(orch.store, found.name)
+    if revoked is None:
+        raise OrchestratorError(f"project '{found.name}' has no approved agent roster")
+    return revoked
+
+
+def roster_drift(orch: Facade, project: str) -> discovery.Drift:
+    """How the project differs from its approved roster, fully checked."""
+    return discovery.roster_drift(orch.store, orch.project(project))
+
+
+def roster_history(orch: Facade, project: str) -> list[profiles.Approval]:
+    return roster.history(orch.store, orch.project(project).name)
+
+
+def role_listing(orch: Facade, project: str | None) -> list[dict[str, Any]]:
+    """What list_roles shows (bindings.listing): the roster's agents, or the interim's
+    roles, of a project; Spartito's roles without one."""
+    if project is None:
+        return bindings.listing(None)
+    found = orch.project(project)
+    takes = getattr(providers.PROVIDERS.get(found.default_provider), "project_agents", None)
+    return bindings.listing(found.path, takes)
+
+
+# -- init ----------------------------------------------------------------------------
+
+
+def generate_roster(orch: Facade, project: str) -> roster.Generated:
+    """The roster `init` would write for the project: the default, with the approved
+    profile's `[roles.*]` and the `.orch/roles/` files translated. Refused when the project
+    has a roster file: the repository's own is never overwritten."""
+    found = orch.project(project)
+    path = roster.path_of(found.path)
+    if path.exists() or path.is_symlink():
+        raise OrchestratorError(
+            f"project '{found.name}' has an agent roster already ({path}): check it with"
+            f" `{config.CLI_NAME} project agents show {found.name}` and approve it with"
+            f" `{config.CLI_NAME} project agents approve {found.name}`"
+        )
+    try:
+        status = profiles.status(orch.store, found.name, found.path)
+        held = "roles" in status.held
+        profile = status.profile if status.approval is not None and not held else None
+    except Exception:
+        profile = None
+    return roster.generate(found.name, found.path, profile)
+
+
+def write_roster(orch: Facade, project: str, text: str) -> profiles.File:
+    """Write a roster's text as the project's `.orch/agents.toml`, untracked, never over an
+    existing file (or through a link); the file as written, checked."""
+    found = orch.project(project)
+    writer = project_profiles.PrivateFile(found, text, roster.FILENAME, create_only=True)
+    try:
+        try:
+            writer.prepare()
+            writer.place()
+        except OrchestratorError:
+            raise
+        except OSError as exc:
+            raise writer._refuse(f"cannot be written: {exc.strerror or exc}") from None
+    finally:
+        writer.close()
+    roster.forget()
+    return roster.read(found.path)
+
+
+def init_roster(orch: Facade, project: str, sha256: str) -> roster.Status:
+    """`init`: write the generated roster the owner was shown (`sha256`: its hash) and
+    approve it. Refused when the project has a roster file, or when what would be written
+    is no longer what was shown."""
+    generated = generate_roster(orch, project)
+    shown = roster.parse(generated.text)
+    if shown.sha256 != sha256:
+        raise OrchestratorError("the generated roster changed since it was shown: run it again")
+    written = write_roster(orch, project, generated.text)
+    return approve_roster(orch, project, written.sha256)
+
+
+@dataclass
+class Seeded:
+    """What add_project did about the roster."""
+
+    state: str
+    wrote: bool = False
+    decision_id: int | None = None
+    notes: list[str] = field(default_factory=list)
+
+
+def seed_roster(
+    orch: Facade, project: Project, mode: str | None, proposer: Agent | None = None
+) -> Seeded | None:
+    """add_project's roster: the default written as `.orch/agents.toml` when the repository
+    has none, untracked. OWNER approves it as well; PROPOSE opens a proposal decision for
+    `proposer` (the interim applies meanwhile). A repository's own roster is never
+    overwritten: it stays `unapproved`. Never raises: a failure is a note."""
+    if mode is None:
+        return None
+    path = roster.path_of(project.path)
+    cli = config.CLI_NAME
+    if path.exists() or path.is_symlink():
+        state = roster.safe_status(orch.store, project.name, project.path).state
+        return Seeded(
+            state,
+            notes=[
+                f"the repository has an agent roster of its own ({state}): check it with"
+                f" `{cli} project agents show {project.name}` and approve it with"
+                f" `{cli} project agents approve {project.name}`"
+            ],
+        )
+    data = roster.default_data()
+    text = roster.render(data, roster.HEADER.format(cli=cli, project=project.name))
+    try:
+        file = write_roster(orch, project.name, text)
+        if mode == OWNER:
+            status = approve_roster(orch, project.name, file.sha256)
+            return Seeded(status.state, wrote=True)
+        seeded = Seeded(roster.UNAPPROVED, wrote=True)
+        if proposer is not None and file.valid:
+            seeded.decision_id = propose_roster(orch, project, file, proposer)
+            seeded.state = roster.PROPOSED
+        return seeded
+    except Exception as exc:
+        state = roster.safe_status(orch.store, project.name, project.path).state
+        return Seeded(state, notes=[f"the default agent roster was not set up: {exc}"[:300]])
+
+
+def propose_roster(orch: Facade, project: Project, file: profiles.File, proposer: Agent) -> int:
+    """Store a roster as the project's proposal (superseding the one before) and open its
+    decision for the owner, recorded for `proposer`; the decision's number."""
+    assert file.data is not None
+    pins = discovery.roster_pins(file.data, project.path)
+    row, superseded = profiles.propose(orch.store, project.name, file, pins, roster.TABLE)
+    for decision_id in superseded:
+        decisions.supersede(orch.store, decision_id, f"superseded by proposal #{row.id}")
+    names = ", ".join(roster.order(file.text)) or "none"
+    question = (
+        f"Approve the agent roster of '{project.name}' (sha256 {(file.sha256 or '')[:12]})?"
+        f" Agents: {names}."
+    )
+    if roster.is_default(file.data):
+        question += " It is the default: Spartito's roles, granting nothing beyond them."
+    cli = config.CLI_NAME
+    recommendation = (
+        f"Read it first: `{cli} project agents show {project.name}`. Commit shares the roster"
+        " with everyone who clones the repository; private keeps it in this checkout only."
+    )
+    try:
+        decision = decisions.record(
+            orch.store,
+            proposer,
+            question[: decisions.QUESTION_CHARS],
+            project_profiles.PROPOSAL_OPTIONS,
+            recommendation,
+        )
+    except BaseException:
+        profiles.drop_proposal(orch.store, row.id, roster.TABLE)
+        raise
+    profiles.set_decision(orch.store, row.id, decision.id, roster.TABLE)
+    return decision.id

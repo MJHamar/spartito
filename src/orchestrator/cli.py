@@ -18,6 +18,7 @@ from typer.core import TyperGroup
 
 from . import __version__, autostart, capabilities, config, loadout, profiles, providers, roles
 from . import mcp as mcp_servers
+from . import roster as rosters
 from .core.access import Caller
 from .models import Agent
 from .providers import McpServer, kit, locate
@@ -106,6 +107,27 @@ profile_app = typer.Typer(
     " has no effect on agents yet.",
 )
 project_app.add_typer(profile_app, name="profile")
+
+
+class ListByDefault(TyperGroup):
+    """`project agents NAME` is `project agents list NAME`."""
+
+    def resolve_command(self, ctx: click.Context, args: list[str]) -> Any:
+        if args and args[0] not in self.commands and not args[0].startswith("-"):
+            args = ["list", *args]
+        return super().resolve_command(ctx, args)
+
+
+agents_app = typer.Typer(
+    cls=ListByDefault,
+    no_args_is_help=True,
+    rich_markup_mode=MARKUP,
+    help="The project's agent roster, agents.toml in the main checkout's Spartito folder: the"
+    " agents leads can start, each with its prompt and grants. List, show, check, write the"
+    f" default (init), approve, revoke it and report its drift. `{CLI} project agents NAME`"
+    " lists it.",
+)
+project_app.add_typer(agents_app, name="agents")
 config_app = typer.Typer(
     no_args_is_help=True,
     rich_markup_mode=MARKUP,
@@ -628,16 +650,28 @@ def project_add(
         ),
     ] = None,
 ) -> None:
-    """Register a git repository as a project."""
+    """Register a git repository as a project. When the repository has no agent roster
+    (agents.toml in its Spartito folder), the default one is written, untracked, approved
+    and printed; run in an agent's turn it is proposed to the owner instead."""
     try:
         o = orch()
-        project = o.add_project(path, name, provider)
+        caller = calling_agent(o)
+        owner = caller is None and not os.environ.get(CHAT_ENV)
+        project = o.add_project(
+            path, name, provider, roster="owner" if owner else "propose", proposer=caller
+        )
     except (OrchestratorError, KeyError) as exc:
         raise fail(exc) from None
     typer.echo(
         f"added {project.name}  {project.path}  (base branch: {project.base_branch},"
         f" provider: {project.default_provider})"
     )
+    seeded = o.seeded.get(project.name)
+    if seeded is not None and seeded.wrote:
+        file = o.roster_status(project.name).file
+        typer.echo(f"agent roster: {file.path} ({seeded.state})")
+        for line in (file.text or "").rstrip().splitlines():
+            typer.echo(f"  | {visible(line)}")
     if note := o.project_note(project):
         typer.secho(f"note: {note}", fg=typer.colors.YELLOW)
 
@@ -951,6 +985,317 @@ def profile_revoke(project: str) -> None:
     typer.echo(f"revoked the approval of {project} (sha256 {revoked.sha256})")
 
 
+# -- the agent roster -------------------------------------------------------
+
+ROSTER_STATES = {
+    "approved": "the roster applies",
+    "drift": "the approved copy applies",
+    "reapprove": "the approved copy applies, without the held agents",
+    "unapproved": "not applied until approved; the interim roster (Spartito's roles) applies",
+    "proposed": "a proposal waits for the owner; the interim roster applies until approved",
+    "none": "no roster: the interim roster (Spartito's roles) applies",
+    "unavailable": "cannot be read: the interim roster applies",
+}
+
+
+def roster_state_line(status: rosters.Status) -> str:
+    state = status.state + (f" ({status.drift})" if status.drift else "")
+    line = f"roster:    {state}: {ROSTER_STATES.get(status.state, '')}"
+    return line + (f" ({status.error})" if status.error else "")
+
+
+def agent_line(entry: dict[str, Any]) -> str:
+    marks = [entry.get("source") or ""]
+    if entry.get("skills"):
+        marks.append("skills")
+    servers = entry.get("mcp_servers")
+    if servers:
+        marks.append("mcp " + (servers if isinstance(servers, str) else ",".join(servers)))
+    if entry.get("answers") == "prose":
+        marks.append("prose")
+    if entry.get("lead_only"):
+        marks.append("lead-only")
+    if entry.get("lead"):
+        marks.append("lead")
+    text = f"{entry['name']:<20} {' '.join(m for m in marks if m):<36} {entry.get('description') or ''}"
+    if entry.get("unavailable"):
+        text += f"  [unavailable: {entry['unavailable']}]"
+    return visible(one_line(text, 200))
+
+
+@agents_app.command("list")
+def agents_list(
+    project: str,
+    as_json: Annotated[bool, typer.Option("--json", help="As JSON.")] = False,
+) -> None:
+    """The agents that can be started in the project (the roster that applies, else the
+    interim roster: Spartito's roles), its state, one line per agent."""
+    o = orch()
+    try:
+        status = o.roster_status(project)
+        listed = o.role_listing(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    if as_json:
+        reply = {"roster": status.summary(), "agents": listed}
+        typer.echo(json.dumps(reply, indent=2, ensure_ascii=False))
+        return
+    typer.echo(roster_state_line(status))
+    if status.counts:
+        typer.echo(f"default:   {status.default}")
+    for entry in listed:
+        typer.echo(agent_line(entry))
+    if status.held:
+        typer.secho(f"held:      {', '.join(status.held)} (approve the roster again)",
+                    fg=typer.colors.YELLOW)  # fmt: skip
+
+
+def entry_lines(entry: rosters.Entry, approval: profiles.Approval | None) -> list[str]:
+    """An entry in full: its source and resolved prompt, its grants and defaults."""
+    lines = [f"[agents.{entry.name}]  source: {entry.shown_source}"]
+    if entry.description:
+        lines.append(f"  description: {entry.description}")
+    pins = (approval.pinned.get("entries") or {}) if approval else {}
+    if entry.source == rosters.BUILTIN:
+        role = rosters.spartito_role(entry.builtin or "")
+        where = role.source if role else "not on this machine"
+        lines.append(f"  prompt:      Spartito role {entry.builtin!r} ({where}), read at each turn")
+    elif entry.source == rosters.DEFINITION:
+        for provider, name in entry.definition.items():
+            pin = pins.get(f"agent:{provider}:{name}")
+            pinned = f"pinned {pin.get('path')} sha256 {pin.get('sha256')}" if pin else "not pinned"
+            lines.append(f"  definition:  {provider} {name} ({pinned})")
+        lines.append(f"  missing:     {entry.missing}"
+                     + (f" (falls back to {entry.builtin!r})" if entry.builtin else ""))  # fmt: skip
+    elif entry.source == rosters.PROMPT_FILE:
+        pin = pins.get(f"prompt:{entry.prompt_file}")
+        if pin:
+            lines.append(f"  prompt_file: {entry.prompt_file} (pinned, sha256 {pin.get('sha256')})")
+            body, _ = rosters.prompt_text(str(pin.get("content") or ""))
+            lines += [f"    | {line}" for line in body.splitlines()]
+            if dropped := rosters.dropped_keys(str(pin.get("content") or "")):
+                lines.append(f"  dropped:     frontmatter keys {', '.join(dropped)}")
+        else:
+            lines.append(f"  prompt_file: {entry.prompt_file} (not pinned: cannot run)")
+    else:
+        lines.append("  prompt:      inline")
+        lines += [f"    | {line}" for line in (entry.prompt or "").splitlines()]
+    servers = entry.mcp_servers
+    shown = servers if isinstance(servers, str) else ", ".join(servers) or "none"
+    lines.append(
+        f"  skills:      {'yes' if entry.skills else 'no'} (Claude, OpenCode: the project's;"
+        " Codex reads the repository's skills and the user's own either way)"
+    )
+    lines.append(f"  mcp_servers: {shown} (of the approved profile's; Claude only for now)")
+    for key in ("tools", "provider", "model", "effort", "output_schema", "worktree"):
+        value = getattr(entry, key)
+        if value is not None:
+            lines.append(f"  {key + ':':<12} {value}")
+    if entry.lead_only:
+        lines.append("  lead_only:   yes (started by the project's lead or the owner only)")
+    return [visible(line) for line in lines]
+
+
+@agents_app.command("show")
+def agents_show(
+    project: str,
+    agent: Annotated[str | None, typer.Argument(help="One agent of the roster.")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Everything, as JSON.")] = False,
+) -> None:
+    """Show the project's agent roster in full: its state, the file and the approval that
+    counts, each entry's source and resolved prompt (the pinned text for the project's own),
+    its grants, the pins and the approvals before."""
+    o = orch()
+    try:
+        status = o.roster_status(project)
+        history = o.roster_history(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    if as_json:
+        typer.echo(json.dumps(status.to_dict(), indent=2, ensure_ascii=False))
+        return
+    typer.echo(roster_state_line(status))
+    typer.echo(f"file:      {status.file.path}" + ("" if status.file.exists else " (none)"))
+    if status.file.sha256:
+        typer.echo(f"sha256:    {status.file.sha256}")
+    for error in status.file.errors:
+        typer.secho(f"error:     {error}", fg=typer.colors.RED)
+    if status.approval:
+        typer.echo(f"approved:  {status.approval.sha256} at {status.approval.approved_at}")
+    if status.held:
+        typer.secho(f"held:      {', '.join(status.held)} (known since the approval; approve"
+                    " again)", fg=typer.colors.YELLOW)  # fmt: skip
+    if status.ignored:
+        typer.secho(f"ignored:   {', '.join(status.ignored)} (keys this version does not"
+                    " know)", fg=typer.colors.YELLOW)  # fmt: skip
+    if status.counts:
+        entries = status.entries()
+    elif status.file.valid and status.file.data is not None:
+        typer.echo(f"not applied until approved: {CLI} project agents approve {project}")
+        agents = status.file.data.get("agents") or {}
+        entries = [rosters.Entry.of(name, table) for name, table in agents.items()]
+    else:
+        entries = []
+    if agent is not None:
+        entries = [entry for entry in entries if entry.name == agent]
+        if not entries:
+            raise fail(f"no agent {agent!r} in the roster of {project}")
+    for entry in entries:
+        for line in entry_lines(entry, status.approval if status.counts else None):
+            typer.echo(line)
+    if status.proposal:
+        typer.echo(
+            f"proposal:  #{status.proposal.id} sha256 {status.proposal.sha256}, waiting for"
+            f" decision #{status.proposal.decision_id}"
+        )
+    if agent is None and history:
+        typer.echo("history:")
+        for row in history:
+            when = row.approved_at or row.created_at
+            typer.echo(f"  #{row.id} {row.state:<10} {when}  sha256 {row.sha256[:12]}")
+
+
+@agents_app.command("lint")
+def agents_lint(project: str) -> None:
+    """Check the project's agent roster file: syntax, names, one prompt source per agent,
+    keys and their values; warn about unknown keys and `builtin` roles missing here. Exits 1
+    on errors."""
+    try:
+        file, warnings = orch().lint_roster(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    for warning in warnings:
+        typer.secho(f"warning: {escaped(warning)}", fg=typer.colors.YELLOW)
+    if not file.exists:
+        raise fail(f"no agent roster: {file.path} ({CLI} project agents init {project})")
+    for error in file.errors:
+        typer.secho(f"error: {escaped(error)}", fg=typer.colors.RED, err=True)
+    if file.errors:
+        raise typer.Exit(1)
+    typer.echo(f"ok  {file.path}  sha256 {file.sha256}")
+
+
+def _init_one(o: Orchestrator, project: str, yes: bool) -> bool:
+    generated = o.generate_roster(project)
+    typer.echo(f"{project}: the agent roster to write, untracked:")
+    for line in generated.text.rstrip().splitlines():
+        typer.echo(f"  | {visible(line)}")
+    for line in generated.translated:
+        typer.echo(f"  translated: {visible(line)}")
+    for line in generated.left_out:
+        typer.secho(f"  left out:   {visible(line)}", fg=typer.colors.YELLOW)
+    if not yes and not typer.confirm(f"Write and approve the agent roster of {project}?"):
+        return False
+    sha = rosters.parse(generated.text).sha256 or ""
+    status = o.init_roster(project, sha)
+    typer.echo(f"{project}: wrote and approved {status.file.path} (roster: {status.state});"
+               " commit it to share it")  # fmt: skip
+    return True
+
+
+@agents_app.command("init")
+def agents_init(
+    project: Annotated[str | None, typer.Argument(help="The project.")] = None,
+    every: Annotated[
+        bool, typer.Option("--all", help="Every project that has no roster file.")
+    ] = False,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Approve without asking.")] = False,
+) -> None:
+    """Write the generated agent roster when the project has no roster file: Spartito's
+    worker, planner, reviewer and tester, with the profile's [roles.*] mapping and the
+    project's own role files (roles/ in its Spartito folder) translated. It is shown, then written untracked and
+    approved after you confirm; commit it to share it. The owner's alone: refused in an
+    agent's turn and in a `{cli} chat` session."""
+    if (project is None) == (not every):
+        raise fail("name a project, or --all")
+    o = owner_only("project agents init")
+    names = [project] if project else [p.name for p in o.projects()]
+    for name in names:
+        try:
+            if every and o.roster_status(name).file.exists:
+                typer.echo(f"{name}: has a roster file; skipped")
+                continue
+            _init_one(o, name, yes)
+        except OrchestratorError as exc:
+            if not every:
+                raise fail(exc) from None
+            typer.secho(f"{name}: {exc}", fg=typer.colors.RED, err=True)
+
+
+@agents_app.command("approve")
+def agents_approve(
+    project: str,
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Approve without asking.")] = False,
+) -> None:
+    """Approve the project's agent roster file as it is now, with the agent definitions and
+    prompt files it names, shown in full first; refused when any of them changes before the
+    approval. Only the latest approval counts. The owner's alone: refused in an agent's turn
+    and in a `{cli} chat` session."""
+    o = owner_only("project agents approve")
+    try:
+        file, pins = o.review_roster(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    if not file.valid or file.data is None or pins is None:
+        reasons = "; ".join(file.errors) or "it is missing"
+        raise fail(f"cannot approve {file.path}: {escaped(reasons)}")
+    typer.echo(f"file:      {file.path}")
+    typer.echo(f"sha256:    {file.sha256}")
+    for line in (file.text or "").rstrip().splitlines():
+        typer.echo(f"  | {escaped(line, chr(9))}")
+    if file.unknown:
+        typer.secho(f"unknown:   {', '.join(file.unknown)} (their agents are not applied)",
+                    fg=typer.colors.YELLOW)  # fmt: skip
+    print_grants(pins.get("entries") or {}, pins.get("missing") or [])
+    if hidden := profiles.hidden_in_grants(pins):
+        raise fail("cannot approve: " + escaped("; ".join(hidden)))
+    if not yes and not typer.confirm("Approve this agent roster?"):
+        raise typer.Exit(1)
+    try:  # exactly what was shown
+        status = o.approve_roster(project, file.sha256, pins)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    typer.echo(f"approved {project}  sha256 {file.sha256}  (roster: {status.state})")
+
+
+@agents_app.command("revoke")
+def agents_revoke(project: str) -> None:
+    """Revoke the project's agent roster approval without approving another: the interim
+    roster (Spartito's roles) applies again; running agents keep what they were created
+    with. The owner's alone: refused in an agent's turn and in a `{cli} chat` session."""
+    o = owner_only("project agents revoke")
+    try:
+        revoked = o.revoke_roster(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    typer.echo(f"revoked the agent roster approval of {project} (sha256 {revoked.sha256})")
+
+
+@agents_app.command("drift")
+def agents_drift(
+    project: str,
+    as_json: Annotated[bool, typer.Option("--json", help="As JSON.")] = False,
+) -> None:
+    """Report how the project differs from its approved agent roster: a changed, missing or
+    invalid file, and changed or vanished pinned agent definitions and prompt files."""
+    try:
+        found = orch().roster_drift(project)
+    except OrchestratorError as exc:
+        raise fail(exc) from None
+    if as_json:
+        typer.echo(json.dumps(found.to_dict(), indent=2, ensure_ascii=False))
+        return
+    if not found.approved:
+        typer.echo(f"no approved agent roster (roster: {found.state})")
+        return
+    for line in found.lines():
+        typer.secho(f"drift: {escaped(line)}", fg=typer.colors.YELLOW)
+    if not found.items:
+        typer.echo("no drift")
+    else:
+        typer.echo(f"approve the current state: {CLI} project agents approve {project}")
+
+
 # -- settings ---------------------------------------------------------------
 
 
@@ -1216,8 +1561,8 @@ def decide(
     answer: Annotated[str, typer.Argument(help="An option number, or free text.")],
 ) -> None:
     """Answer a decision; the agent receives it as a message from you. The decision of a
-    profile proposal is the owner's alone: refused in an agent's turn and in a `{cli} chat`
-    session."""
+    profile or agent roster proposal is the owner's alone: refused in an agent's turn and in
+    a `{cli} chat` session."""
     o = orch()
     if o.is_profile_proposal(decision_id):
         o = owner_only("decide")
@@ -1229,6 +1574,8 @@ def decide(
     typer.echo(f"#{decision_id} answered: {chosen} -> {result['agent_id']}  run {result['run_id']}")
     if "profile" in result:  # the decision of a profile proposal
         typer.echo(f"profile: {result['profile']}")
+    if "roster" in result:  # the decision of an agent roster proposal
+        typer.echo(f"agent roster: {result['roster']}")
 
 
 # -- task board -------------------------------------------------------------
@@ -1571,7 +1918,15 @@ def spawn(
     task: Annotated[str, typer.Argument(help="The self-contained brief for the agent.")],
     project: Annotated[str, typer.Option("--project", "-p")],
     name: Annotated[str | None, typer.Option("--name", "-n")] = None,
-    role: Annotated[str, typer.Option("--role", "-r")] = "worker",
+    role: Annotated[
+        str | None,
+        typer.Option(
+            "--role",
+            "-r",
+            help=f"An agent of the project's roster (`{CLI} project agents PROJECT`), or a"
+            " role; default: the roster's default, else worker.",
+        ),
+    ] = None,
     provider: Annotated[
         str | None, typer.Option(help=f"One of: {', '.join(providers.PROVIDERS)}.")
     ] = None,
@@ -1621,7 +1976,7 @@ def spawn(
         agent, run = o.spawn(
             project, task, name=name, role=role, provider=provider, model=model, effort=effort,
             worktree=worktree, share_with=share, base=base, after=after, permission=permission,
-            capabilities=own, granter=calling_agent(o) if own else None, branch=branch,
+            capabilities=own, granter=calling_agent(o), branch=branch,
         )  # fmt: skip
     except OrchestratorError as exc:
         raise fail(exc) from None

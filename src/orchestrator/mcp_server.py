@@ -16,7 +16,7 @@ import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 
-from . import bindings, board, capabilities, config, providers
+from . import board, capabilities, config, providers
 from .core.access import Caller
 from .core.delivery import delivery_floor as _delivery_floor  # noqa: F401 (old import path)
 from .core.delivery import wait_for_agents as _wait  # noqa: F401 (old import path)
@@ -104,6 +104,8 @@ def _queued(
     }
     if "binding" in view:
         reply["binding"] = view["binding"]
+    if "agent" in view:  # the agent roster's entry it was created with
+        reply["agent"] = view["agent"]
     return {**reply, "note": note} if note else reply
 
 
@@ -174,9 +176,14 @@ def add_project(
     `default_provider`: a provider available here; default: the first available.
     """
     orch = _orch()
-    if Caller.from_env(orch).scoped():
+    access = Caller.from_env(orch)
+    if access.scoped():
         raise OrchestratorError("only the top-level orchestrator registers projects")
-    project = orch.add_project(path, name, default_provider)
+    # The default agent roster is written and proposed to the owner (a decision), never
+    # approved by the orchestrator.
+    project = orch.add_project(
+        path, name, default_provider, roster="propose", proposer=access.agent()
+    )
     return {**vars(project), "note": orch.project_note(project)}
 
 
@@ -185,15 +192,8 @@ def list_roles(project: str | None = None) -> list[dict[str, Any]]:
     """List the roles an agent can be spawned with (worker, reviewer, planner, ...)."""
     orch = _orch()
     access = Caller.from_env(orch)
-    path = orch.project(access.project(project)).path if project or access.scoped() else None
-    listed = []
-    for r in bindings.available_roles(path):
-        entry = {"name": r.name, "description": r.description, "lead": r.lead}
-        entry["worktree"] = r.worktree
-        if r.binding is not None:  # mapped by the project's profile: per provider
-            entry["binding"] = r.binding.summary()
-        listed.append(entry)
-    return listed
+    name = access.project(project) if project or access.scoped() else None
+    return orch.role_listing(name)
 
 
 @server.tool()
@@ -201,7 +201,7 @@ def spawn_agent(
     task: str,
     project: str | None = None,
     name: str | None = None,
-    role: str = "worker",
+    role: str = "",
     provider: str | None = None,
     model: str | None = None,
     effort: str | None = None,
@@ -246,7 +246,7 @@ def spawn_agent(
         access.project(project),
         task,
         name=name,
-        role=role,
+        role=role or None,  # the project roster's default
         provider=provider,
         model=model,
         effort=effort,

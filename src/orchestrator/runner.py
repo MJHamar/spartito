@@ -40,6 +40,7 @@ from . import (
     profiles,
     providers,
     roles,
+    roster,
     settings,
     sources,
 )
@@ -157,8 +158,16 @@ def render_prompt(store: Store, prompt: str) -> str:
 
 
 def bound(role: roles.Role) -> bool:
-    """Whether the turn runs a project's own agent definition (a project-bound role)."""
+    """Whether the turn runs a project's own agent definition (a project-bound role), or an
+    agent roster's project-authored prompt: inside the workspace frame, not Spartito's
+    Context."""
     return role.definition is not None and role.definition.definition is not None
+
+
+def prose(role: roles.Role) -> bool:
+    """Whether a bound turn answers in prose: a definition always, a roster prompt without
+    an `output_schema`."""
+    return bound(role) and role.output_schema is None
 
 
 def workspace_frame(agent: Agent) -> str:
@@ -214,15 +223,19 @@ def lead_environment(
     store: Store, run_id: int, agent: Agent, project: Project, role: roles.Role
 ) -> tuple[roles.Role, str | None]:
     """A lead's role and Project environment section under its project's approved profile
-    (lead_env): its loadout for a profiled project and the section; the role unchanged and
-    None without one. A profile that cannot be read gives neither, with a line in the log."""
+    (lead_env): its loadout for a profiled project and the section, which lists the agent
+    roster when it is not the default; the role unchanged and None without one (a section
+    of the roster alone when only a roster that is not the default is approved). A profile that cannot be read gives neither, with a line in the log."""
     try:
+        agents = roster.safe_status(store, project.name, project.path)
         status = profiles.status(store, project.name, project.path)
         if not lead_env.applies(status) or status.profile is None:
+            if lead_env.shows_roster(agents):  # an approved roster without a profile
+                return role, lead_env.roster_section(agents)
             return role, None
         base = project.base_branch
         missing = lead_env.checkout_only(project.path, base, status.profile)
-        return lead_env.lead_role(role), lead_env.section(status, missing, base)
+        return lead_env.lead_role(role), lead_env.section(status, missing, base, agents)
     except Exception as exc:
         line = f"project environment not given: {type(exc).__name__}: {exc}"
         store.add_event(run_id, agent.id, "info", line)
@@ -267,6 +280,7 @@ def with_project_servers(
     agent: Agent,
     status: profiles.Status | None,
     granted: capabilities.Resolution,
+    only: list[str] | None = None,
 ) -> capabilities.Resolution:
     """`granted` with the servers of `mcp = project` (loadout.Loadout.project_mcp): those of
     the project's approved profile, written from the approval's pins (in drift the approved
@@ -274,13 +288,24 @@ def with_project_servers(
     an item of origin `project`, source `profile`; each one not given is a line in the log.
     None without an approval, in `reapprove` or on a provider without `carries_mcp_servers`,
     each with a note (the last two only when the profile names servers). A name a server
-    added in Spartito has is the added server's."""
+    added in Spartito has is the added server's. `only`: the names an agent roster's entry
+    selects (bindings.server_filter; None: all); one the profile does not grant is a line in
+    the log, never given."""
     if not lead_env.applies(status):
         store.add_event(run_id, agent.id, "info", PROJECT_MCP_UNAPPROVED)
         return granted
     assert status is not None and status.approval is not None and status.profile is not None
     names = (status.profile.get("environment") or {}).get("mcp_servers") or []
-    if not isinstance(names, list) or not names:
+    if not isinstance(names, list):
+        return granted
+    if only is not None:
+        for name in only:
+            if name not in names:
+                why = "the approved profile does not grant it"
+                line = PROJECT_SERVER_SKIPPED.format(name=name, why=why)
+                store.add_event(run_id, agent.id, "info", line)
+        names = [name for name in names if name in only]
+    if not names:
         return granted
     if status.state == profiles.REAPPROVE:
         held = "held: " + ", ".join(status.held)
@@ -404,6 +429,7 @@ def execute(store: Store, run: Run, agent: Agent, project: Project | None) -> No
         project.path if project else None,
         warn=lambda text: store.add_event(run.id, agent.id, "info", text),
         profiled=lead_env.applies(status),
+        known=bindings.known_names(project.path) if project else None,
     )
     if compact:  # the CLI's own `/compact` is a slash command; the rest of the loadout stays
         resolved = dataclasses.replace(resolved, slash_commands=True)
@@ -411,7 +437,9 @@ def execute(store: Store, run: Run, agent: Agent, project: Project | None) -> No
     # tools keep its prompt cache (an "off" wiring must reach it as well).
     granted = capabilities.resolve(store, agent)
     if resolved.project_mcp:
-        granted = with_project_servers(store, run.id, agent, status, granted)
+        granted = with_project_servers(
+            store, run.id, agent, status, granted, bindings.server_filter(role)
+        )
     # Every process the CLI starts inherits this mark, also those that leave its session.
     token = f"{run.id}-{uuid.uuid4().hex}"
     mark = f"{TURN_ENV}={token}"
@@ -431,7 +459,7 @@ def execute(store: Store, run: Run, agent: Agent, project: Project | None) -> No
         mcp=mcp_server(agent) if role.lead else None,
         lead=role.lead,
         # A project-bound worker answers in prose: no schema, whatever the run asked.
-        output_schema=None if compact or bound(role) else run.output_schema,
+        output_schema=None if compact or prose(role) else run.output_schema,
         writable_dirs=writable,
         loadout=resolved,
         compact_below=compact_limit(before) if compact else None,
@@ -671,13 +699,19 @@ def check_head(store: Store, run_id: int, agent: Agent, role: roles.Role) -> Non
 
 
 def check_profile_drift(store: Store, run_id: int, agent: Agent, project: Project) -> None:
-    """The cheap drift check of the project's approved profile at the start of a lead's
-    turn (discovery.lead_turn_check, within its time budget): a new drift opens one decision
+    """The cheap drift check of the project's approved profile and agent roster at the
+    start of a lead's turn (discovery.lead_turn_check, within its time budget): a new drift opens one decision
     and adds a line to the turn's log. It never stops the turn."""
     try:
         line = discovery.lead_turn_check(store, agent, project)
     except Exception as exc:
         line = f"profile drift check failed: {type(exc).__name__}: {exc}"
+    if line:
+        store.add_event(run_id, agent.id, "info", line)
+    try:  # the agent roster's, the same way (roster.py)
+        line = discovery.roster_lead_turn_check(store, agent, project)
+    except Exception as exc:
+        line = f"roster drift check failed: {type(exc).__name__}: {exc}"
     if line:
         store.add_event(run_id, agent.id, "info", line)
 

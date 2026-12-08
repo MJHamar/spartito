@@ -76,6 +76,8 @@ SERVER_RISK = (
     " calls. The entry is pinned, but code its command runs from the repository (such as"
     " `node scripts/server.js`) is not: approve only servers you trust."
 )
+# The table of the profile's approvals (the agent roster has its own, roster.py).
+TABLE = "project_profiles"
 # The states of a row of project_profiles.
 ROW_APPROVED, ROW_REVOKED = "approved", "revoked"
 ROW_PROPOSED, ROW_REJECTED, ROW_SUPERSEDED = "proposed", "rejected", "superseded"
@@ -217,7 +219,7 @@ def _multiline(key: Key) -> bool:
     return key[:1] == ("summary",) or (len(key) >= 3 and key[0] == "sources" and key[2] == "select")
 
 
-def _characters(check: Check, data: Any) -> None:
+def _characters(check: Check, data: Any, multiline: Callable[[Key], bool] = _multiline) -> None:
     """Refuse control and invisible characters (NUL, ESC, DEL, C1 controls, zero-width and
     bidi controls, tags, private use, unassigned code points, lone surrogates, line
     separators) in keys and string values: they could hide text from the owner's display, or
@@ -226,7 +228,7 @@ def _characters(check: Check, data: Any) -> None:
     while todo:
         key, value = todo.pop()
         if isinstance(value, str):
-            allowed = MULTILINE if _multiline(key) else ""
+            allowed = MULTILINE if multiline(key) else ""
             bad = next((c for c in value if c not in allowed and hidden(c)), None)
             if bad is not None:
                 check.error(key, f"holds the control or invisible character {code_point(bad)}")
@@ -533,11 +535,16 @@ def _depth(data: Any) -> int:
     return deepest
 
 
-def parse(text: str, path: Path | None = None) -> File:
+def parse(
+    text: str,
+    path: Path | None = None,
+    checker: Callable[[dict[str, Any]], Check] | None = None,
+) -> File:
     """Parse and check a profile's text. Never raises for what the text holds: a file the
     parser cannot take (invalid TOML, nesting deep enough to exhaust its recursion), nests
     deeper than MAX_DEPTH or cannot be put in canonical form (an integer past int's digit
-    limit, a lone surrogate) is an error of the file."""
+    limit, a lone surrogate) is an error of the file. `checker`: the schema's check (the
+    profile's by default; the agent roster's, roster.py)."""
     file = File(path or Path(FILENAME), True, text)
     try:
         data = tomllib.loads(text)
@@ -558,7 +565,7 @@ def parse(text: str, path: Path | None = None) -> File:
     except ValueError:  # an integer too long to write out (int's digit limit)
         file.errors.append("holds an integer too large for a profile")
         return file
-    found = check(data)
+    found = (checker or check)(data)
     file.data, file.sha256 = data, sha256
     file.errors, file.unknown, file.known = found.errors, sorted(found.unknown), sorted(found.known)
     return file
@@ -566,9 +573,17 @@ def parse(text: str, path: Path | None = None) -> File:
 
 def read(project_path: str | Path) -> File:
     """The profile file of a main checkout (`<path>/.orch/project.toml`), checked."""
-    path = path_of(project_path)
-    if not path.is_file():
-        return File(path, False)
+    return read_file(path_of(project_path))
+
+
+def read_file(path: Path, checker: Callable[[dict[str, Any]], Check] | None = None) -> File:
+    """A file of a main checkout's `.orch`, read (at most MAX_BYTES) and checked by `checker`
+    (parse). Never raises."""
+    try:
+        if not path.is_file():
+            return File(path, False)
+    except OSError as exc:
+        return File(path, True, errors=[f"cannot read: {exc}"])
     try:
         with path.open("rb") as handle:  # never more than one byte past the limit
             raw = handle.read(MAX_BYTES + 1)
@@ -580,7 +595,7 @@ def read(project_path: str | Path) -> File:
         text = raw.decode("utf-8-sig")  # a byte order mark is accepted and not hashed
     except UnicodeDecodeError as exc:
         return File(path, True, errors=[f"not UTF-8: {exc}"])
-    return parse(text, path)
+    return parse(text, path, checker)
 
 
 # -- approvals --------------------------------------------------------------
@@ -663,31 +678,36 @@ def grants_servers(pinned: dict[str, Any]) -> bool:
     return any(str(key).startswith("mcp:") for key in pinned.get("entries") or {})
 
 
-def latest(store: Store, project: str) -> Approval | None:
+def latest(store: Store, project: str, table: str = TABLE) -> Approval | None:
     """The approval that counts: the project's latest, unless it was revoked."""
     with store.connection() as conn:
         row = conn.execute(
-            "SELECT * FROM project_profiles WHERE project = ? AND state = ?"
-            " ORDER BY id DESC LIMIT 1",
+            f"SELECT * FROM {table} WHERE project = ? AND state = ? ORDER BY id DESC LIMIT 1",
             (project, ROW_APPROVED),
         ).fetchone()
     return Approval.from_row(row) if row else None
 
 
-def history(store: Store, project: str) -> list[Approval]:
+def history(store: Store, project: str, table: str = TABLE) -> list[Approval]:
     with store.connection() as conn:
         rows = conn.execute(
-            "SELECT * FROM project_profiles WHERE project = ? ORDER BY id", (project,)
+            f"SELECT * FROM {table} WHERE project = ? ORDER BY id", (project,)
         ).fetchall()
     return [Approval.from_row(row) for row in rows]
 
 
-def _row(conn: sqlite3.Connection, row_id: int | None) -> Approval:
-    row = conn.execute("SELECT * FROM project_profiles WHERE id = ?", (row_id,)).fetchone()
+def _row(conn: sqlite3.Connection, row_id: int | None, table: str = TABLE) -> Approval:
+    row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (row_id,)).fetchone()
     return Approval.from_row(row)
 
 
-def approve(store: Store, project: str, file: File, pins: dict[str, Any] | None = None) -> Approval:
+def approve(
+    store: Store,
+    project: str,
+    file: File,
+    pins: dict[str, Any] | None = None,
+    table: str = TABLE,
+) -> Approval:
     """Approve a valid profile with its pins, revoking every earlier approval of the
     project, in one transaction. Raises ValueError for a file that is missing or has
     errors."""
@@ -698,11 +718,11 @@ def approve(store: Store, project: str, file: File, pins: dict[str, Any] | None 
     stamp = now()
     with store.transaction() as conn:
         conn.execute(
-            "UPDATE project_profiles SET state = ?, revoked_at = ? WHERE project = ? AND state = ?",
+            f"UPDATE {table} SET state = ?, revoked_at = ? WHERE project = ? AND state = ?",
             (ROW_REVOKED, stamp, project, ROW_APPROVED),
         )
         cursor = conn.execute(
-            "INSERT INTO project_profiles (project, state, content, sha256, text, pins,"
+            f"INSERT INTO {table} (project, state, content, sha256, text, pins,"
             " known_keys, version, created_at, approved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 project,
@@ -717,18 +737,19 @@ def approve(store: Store, project: str, file: File, pins: dict[str, Any] | None 
                 stamp,
             ),
         )
-        approved = _row(conn, cursor.lastrowid)
-        credentials.bind(conn, project, approved.id, file.data)
+        approved = _row(conn, cursor.lastrowid, table)
+        if table == TABLE:
+            credentials.bind(conn, project, approved.id, file.data)
     forget()
     return approved
 
 
-def proposal(store: Store, project: str) -> Approval | None:
+def proposal(store: Store, project: str, table: str = TABLE) -> Approval | None:
     """The proposal that waits for the owner: the project's latest row in state proposed
     whose decision is still open (one withdrawn or gone leaves it waiting for nothing)."""
     with store.connection() as conn:
         row = conn.execute(
-            "SELECT p.* FROM project_profiles p JOIN decisions d ON d.id = p.decision_id"
+            f"SELECT p.* FROM {table} p JOIN decisions d ON d.id = p.decision_id"
             " WHERE p.project = ? AND p.state = ? AND d.state = 'open'"
             " ORDER BY p.id DESC LIMIT 1",
             (project, ROW_PROPOSED),
@@ -736,18 +757,18 @@ def proposal(store: Store, project: str) -> Approval | None:
     return Approval.from_row(row) if row else None
 
 
-def of_decision(store: Store, decision_id: int) -> Approval | None:
+def of_decision(store: Store, decision_id: int, table: str = TABLE) -> Approval | None:
     """The proposal a decision asks about, None when it asks about none."""
     with store.connection() as conn:
         row = conn.execute(
-            "SELECT * FROM project_profiles WHERE decision_id = ? ORDER BY id DESC LIMIT 1",
+            f"SELECT * FROM {table} WHERE decision_id = ? ORDER BY id DESC LIMIT 1",
             (decision_id,),
         ).fetchone()
     return Approval.from_row(row) if row else None
 
 
 def propose(
-    store: Store, project: str, file: File, pins: dict[str, Any]
+    store: Store, project: str, file: File, pins: dict[str, Any], table: str = TABLE
 ) -> tuple[Approval, list[int]]:
     """Store a valid profile as the project's proposal, superseding the proposals before;
     the new row and the decisions of the superseded ones (to withdraw). Raises ValueError
@@ -756,15 +777,15 @@ def propose(
         raise ValueError("the profile has errors: " + "; ".join(file.errors))
     with store.transaction() as conn:
         older = conn.execute(
-            "SELECT decision_id FROM project_profiles WHERE project = ? AND state = ?",
+            f"SELECT decision_id FROM {table} WHERE project = ? AND state = ?",
             (project, ROW_PROPOSED),
         ).fetchall()
         conn.execute(
-            "UPDATE project_profiles SET state = ? WHERE project = ? AND state = ?",
+            f"UPDATE {table} SET state = ? WHERE project = ? AND state = ?",
             (ROW_SUPERSEDED, project, ROW_PROPOSED),
         )
         cursor = conn.execute(
-            "INSERT INTO project_profiles (project, state, content, sha256, text, pins,"
+            f"INSERT INTO {table} (project, state, content, sha256, text, pins,"
             " known_keys, version, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 project,
@@ -778,23 +799,19 @@ def propose(
                 now(),
             ),
         )
-        row = _row(conn, cursor.lastrowid)
+        row = _row(conn, cursor.lastrowid, table)
     return row, [r["decision_id"] for r in older if r["decision_id"] is not None]
 
 
-def set_decision(store: Store, row_id: int, decision_id: int) -> None:
+def set_decision(store: Store, row_id: int, decision_id: int, table: str = TABLE) -> None:
     with store.connection() as conn:
-        conn.execute(
-            "UPDATE project_profiles SET decision_id = ? WHERE id = ?", (decision_id, row_id)
-        )
+        conn.execute(f"UPDATE {table} SET decision_id = ? WHERE id = ?", (decision_id, row_id))
 
 
-def drop_proposal(store: Store, row_id: int) -> None:
+def drop_proposal(store: Store, row_id: int, table: str = TABLE) -> None:
     """Delete a proposal whose decision could not be opened."""
     with store.connection() as conn:
-        conn.execute(
-            "DELETE FROM project_profiles WHERE id = ? AND state = ?", (row_id, ROW_PROPOSED)
-        )
+        conn.execute(f"DELETE FROM {table} WHERE id = ? AND state = ?", (row_id, ROW_PROPOSED))
 
 
 def approve_proposal(
@@ -802,60 +819,61 @@ def approve_proposal(
     row_id: int,
     pins: dict[str, Any],
     during: Callable[[], None] | None = None,
+    table: str = TABLE,
 ) -> Approval:
     """Make a proposal the approval that counts, with `pins`, revoking the one before.
     `during`: called inside the transaction once the rows are written; what it raises rolls
     the approval back. Raises ValueError when it is no longer a proposal."""
     stamp = now()
     with store.transaction() as conn:
-        row = _row(conn, row_id)
+        row = _row(conn, row_id, table)
         if row.state != ROW_PROPOSED:
             raise ValueError(f"the proposal is {row.state}")
         conn.execute(
-            "UPDATE project_profiles SET state = ?, revoked_at = ? WHERE project = ? AND state = ?",
+            f"UPDATE {table} SET state = ?, revoked_at = ? WHERE project = ? AND state = ?",
             (ROW_REVOKED, stamp, row.project, ROW_APPROVED),
         )
         conn.execute(
-            "UPDATE project_profiles SET state = ?, approved_at = ?, pins = ? WHERE id = ?",
+            f"UPDATE {table} SET state = ?, approved_at = ?, pins = ? WHERE id = ?",
             (ROW_APPROVED, stamp, json.dumps(pins, sort_keys=True, ensure_ascii=False), row_id),
         )
-        approved = _row(conn, row_id)
-        credentials.bind(conn, row.project, row_id, approved.data)
+        approved = _row(conn, row_id, table)
+        if table == TABLE:
+            credentials.bind(conn, row.project, row_id, approved.data)
         if during is not None:
             during()
     forget()
     return approved
 
 
-def reject_proposal(store: Store, row_id: int) -> None:
+def reject_proposal(store: Store, row_id: int, table: str = TABLE) -> None:
     with store.connection() as conn:
         conn.execute(
-            "UPDATE project_profiles SET state = ? WHERE id = ? AND state = ?",
+            f"UPDATE {table} SET state = ? WHERE id = ? AND state = ?",
             (ROW_REJECTED, row_id, ROW_PROPOSED),
         )
 
 
-def set_seen(store: Store, row_id: int, seen: list[str]) -> None:
+def set_seen(store: Store, row_id: int, seen: list[str], table: str = TABLE) -> None:
     """Record the drift an approval was last found in (discovery.py)."""
     with store.connection() as conn:
         conn.execute(
-            "UPDATE project_profiles SET drift_seen = ? WHERE id = ?",
+            f"UPDATE {table} SET drift_seen = ? WHERE id = ?",
             (json.dumps(sorted(seen), ensure_ascii=False), row_id),
         )
 
 
-def revoke(store: Store, project: str) -> Approval | None:
+def revoke(store: Store, project: str, table: str = TABLE) -> Approval | None:
     """Revoke the approval that counts; the one revoked, None when there was none."""
     with store.transaction() as conn:
         row = conn.execute(
-            "SELECT * FROM project_profiles WHERE project = ? AND state = ?"
-            " ORDER BY id DESC LIMIT 1",
+            f"SELECT * FROM {table} WHERE project = ? AND state = ? ORDER BY id DESC LIMIT 1",
             (project, ROW_APPROVED),
         ).fetchone()
         if row is None:
             return None
         conn.execute(
-            "UPDATE project_profiles SET state = ?, revoked_at = ? WHERE project = ? AND state = ?",
+            f"UPDATE {table} SET state = ?, revoked_at = ? WHERE project = ? AND state = ?",
             (ROW_REVOKED, now(), project, ROW_APPROVED),
         )
     forget()
@@ -864,11 +882,13 @@ def revoke(store: Store, project: str) -> Approval | None:
 
 def delete_project(store: Store, project: str) -> int:
     """Delete every row of the project (it is removed, or registered again under a name an
-    older version left rows of), its credential bindings with them (the credentials stay);
-    how many approvals."""
+    older version left rows of), its credential bindings with them (the credentials stay)
+    and its agent roster's approvals (roster.py, table project_rosters); how many profile
+    approvals."""
     with store.transaction() as conn:
         credentials.delete_project(conn, project)
-        return conn.execute("DELETE FROM project_profiles WHERE project = ?", (project,)).rowcount
+        conn.execute("DELETE FROM project_rosters WHERE project = ?", (project,))
+        return conn.execute(f"DELETE FROM {TABLE} WHERE project = ?", (project,)).rowcount
 
 
 # -- what applies -----------------------------------------------------------

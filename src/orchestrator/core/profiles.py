@@ -24,7 +24,7 @@ import secrets
 import stat
 from typing import Any, Protocol
 
-from .. import config, decisions, discovery, git, profiles
+from .. import config, decisions, discovery, git, profiles, roster
 from ..errors import OrchestratorError
 from ..models import Agent, Project, Run
 from ..sources import credentials, mirror
@@ -55,9 +55,9 @@ def profile_status(orch: Facade, project: str) -> profiles.Status:
 
 
 def profile_summary(orch: Facade, project: Project) -> dict[str, Any]:
-    """The compact form list_projects shows. Never raises: one project's profile that
-    cannot be read must not break the listing of all of them, so a failure is shown as
-    state "unavailable" with its reason."""
+    """The compact form list_projects shows, with the agent roster's state and agents
+    (`roster`). Never raises: one project's profile that cannot be read must not break the
+    listing of all of them, so a failure is shown as state "unavailable" with its reason."""
     try:
         summary = profiles.status(orch.store, project.name, project.path).summary()
         if summary.get("sources"):  # each with whether its last sync worked, and when
@@ -69,6 +69,7 @@ def profile_summary(orch: Facade, project: Project) -> dict[str, Any]:
                 if row := synced.get(source["name"]):
                     source["ok"] = row["error"] is None and row["last_ok_at"] is not None
                     source["last_ok_at"] = row["last_ok_at"]
+        summary["roster"] = roster.safe_status(orch.store, project.name, project.path).summary()
         return summary
     except Exception as exc:
         return {"state": profiles.UNAVAILABLE, "error": f"{type(exc).__name__}: {exc}"[:200]}
@@ -282,16 +283,25 @@ class PrivateFile:
     Refused, with the reason: a tracked file (it would change a committed file), `.orch` or
     the file a link, `.orch` not a directory, the file a directory."""
 
-    def __init__(self, project: Project, text: str) -> None:
+    def __init__(
+        self,
+        project: Project,
+        text: str,
+        filename: str = profiles.FILENAME,
+        create_only: bool = False,
+    ) -> None:
         self.project, self.text = project, text
-        self.rel = f".orch/{profiles.FILENAME}"
+        self.filename, self.create_only = filename, create_only
+        self.rel = f".orch/{filename}"
         self.dir_fd: int | None = None
         self.temp: str | None = None
         self.backup: str | None = None
         self.placed = False
 
     def _refuse(self, why: str) -> OrchestratorError:
-        return OrchestratorError(f"cannot keep the profile private: {self.rel} {why}")
+        if self.filename == profiles.FILENAME:
+            return OrchestratorError(f"cannot keep the profile private: {self.rel} {why}")
+        return OrchestratorError(f"cannot write the agent roster: {self.rel} {why}")
 
     def prepare(self) -> None:
         try:
@@ -323,8 +333,9 @@ class PrivateFile:
                 raise
         finally:
             os.close(root_fd)
-        self._check_target()
-        name = f".project-{secrets.token_hex(8)}.toml"
+        if self._check_target() and self.create_only:
+            raise self._refuse("exists: the repository's own file is never overwritten")
+        name = f".{self.filename.removesuffix('.toml')}-{secrets.token_hex(8)}.toml"
         # Mode 0666 less the umask, as any file the owner writes (not mkstemp's 0600).
         fd = os.open(
             name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666, dir_fd=self.dir_fd
@@ -338,7 +349,7 @@ class PrivateFile:
     def _check_target(self) -> bool:
         """Whether the file exists now; refused when it is a link or not a regular file."""
         try:
-            info = os.lstat(profiles.FILENAME, dir_fd=self.dir_fd)
+            info = os.lstat(self.filename, dir_fd=self.dir_fd)
         except FileNotFoundError:
             return False
         if stat.S_ISLNK(info.st_mode):
@@ -352,11 +363,13 @@ class PrivateFile:
     def place(self) -> None:
         assert self.dir_fd is not None and self.temp is not None
         if self._check_target():  # checked again: it may have changed since prepare
-            self.backup = f".project-{secrets.token_hex(8)}.previous"
-            os.link(profiles.FILENAME, self.backup, src_dir_fd=self.dir_fd,
+            if self.create_only:
+                raise self._refuse("exists: the repository's own file is never overwritten")
+            self.backup = f".{self.filename.removesuffix('.toml')}-{secrets.token_hex(8)}.previous"
+            os.link(self.filename, self.backup, src_dir_fd=self.dir_fd,
                     dst_dir_fd=self.dir_fd, follow_symlinks=False)  # fmt: skip
         try:
-            os.replace(self.temp, profiles.FILENAME, src_dir_fd=self.dir_fd,
+            os.replace(self.temp, self.filename, src_dir_fd=self.dir_fd,
                        dst_dir_fd=self.dir_fd)  # fmt: skip
         except IsADirectoryError:
             raise self._refuse("is a directory") from None
@@ -366,12 +379,12 @@ class PrivateFile:
         if not self.placed or self.dir_fd is None:
             return
         if self.backup:
-            os.replace(self.backup, profiles.FILENAME, src_dir_fd=self.dir_fd,
+            os.replace(self.backup, self.filename, src_dir_fd=self.dir_fd,
                        dst_dir_fd=self.dir_fd)  # fmt: skip
             self.backup = None
         else:
             with contextlib.suppress(FileNotFoundError):
-                os.unlink(profiles.FILENAME, dir_fd=self.dir_fd)
+                os.unlink(self.filename, dir_fd=self.dir_fd)
         self.placed = False
 
     def close(self) -> None:
@@ -385,17 +398,26 @@ class PrivateFile:
         self.dir_fd = None
 
 
-def _approve(orch: Facade, row: profiles.Approval, pins: dict[str, Any], private: bool) -> None:
-    """Approve a proposal; with `private`, also write its file, both or neither: the file
-    is moved into place inside the approval's transaction, and put back as it was when the
-    approval is not committed."""
+def _approve(
+    orch: Facade,
+    row: profiles.Approval,
+    pins: dict[str, Any],
+    private: bool,
+    table: str = profiles.TABLE,
+) -> None:
+    """Approve a proposal (of a profile, or of an agent roster: `table`); with `private`,
+    also write its file, both or neither: the file is moved into place inside the
+    approval's transaction, and put back as it was when the approval is not committed."""
+    other = {} if table == profiles.TABLE else {"table": table}
     if not private:
         try:
-            profiles.approve_proposal(orch.store, row.id, pins)
+            profiles.approve_proposal(orch.store, row.id, pins, **other)
         except ValueError as exc:
             raise OrchestratorError(str(exc)) from None
+        roster.forget()
         return
-    writer = PrivateFile(orch.project(row.project), row.text or "")
+    filename = profiles.FILENAME if table == profiles.TABLE else roster.FILENAME
+    writer = PrivateFile(orch.project(row.project), row.text or "", filename)
     try:
         try:
             writer.prepare()
@@ -404,7 +426,8 @@ def _approve(orch: Facade, row: profiles.Approval, pins: dict[str, Any], private
         except OSError as exc:
             raise writer._refuse(f"cannot be written: {exc.strerror or exc}") from None
         try:
-            profiles.approve_proposal(orch.store, row.id, pins, during=writer.place)
+            profiles.approve_proposal(orch.store, row.id, pins, writer.place, **other)
+            roster.forget()
         except ValueError as exc:
             writer.undo()
             raise OrchestratorError(str(exc)) from None
@@ -421,17 +444,27 @@ def _approve(orch: Facade, row: profiles.Approval, pins: dict[str, Any], private
         writer.close()
 
 
+def _proposal_of(orch: Facade, decision_id: int) -> tuple[profiles.Approval | None, str]:
+    """The proposal a decision asks about and its table: a profile's, or an agent
+    roster's (roster.py)."""
+    row = profiles.of_decision(orch.store, decision_id)
+    if row is not None:
+        return row, profiles.TABLE
+    return profiles.of_decision(orch.store, decision_id, roster.TABLE), roster.TABLE
+
+
 def is_proposal(orch: Facade, decision_id: int) -> bool:
-    """Whether the decision asks about a profile proposal (answering it approves or rejects
-    the profile: the owner's alone)."""
-    return profiles.of_decision(orch.store, decision_id) is not None
+    """Whether the decision asks about a profile or agent roster proposal (answering it
+    approves or rejects it: the owner's alone)."""
+    return _proposal_of(orch, decision_id)[0] is not None
 
 
 def answer_proposal(orch: Facade, decision_id: int, answer: Any) -> dict[str, Any] | None:
     """Answer the decision of a profile proposal; None when the decision asks about none
     (the caller answers it as any other). Approving takes the pins again and refuses when
     a grant changed since the proposal was shown."""
-    row = profiles.of_decision(orch.store, decision_id)
+    row, table = _proposal_of(orch, decision_id)
+    rostered = table == roster.TABLE
     decision = decisions.get(orch.store, decision_id)
     if row is None or decision is None or decision.state != decisions.OPEN:
         return None
@@ -450,29 +483,36 @@ def answer_proposal(orch: Facade, decision_id: int, answer: Any) -> dict[str, An
         if row.state != profiles.ROW_PROPOSED:
             raise OrchestratorError(f"the proposal is {row.state}")
         project = orch.project(row.project)
-        pins = discovery.pins(row.data, project.path)
+        if rostered:
+            pins = discovery.roster_pins(row.data, project.path)
+        else:
+            pins = discovery.pins(row.data, project.path)
         if discovery.pin_hashes(pins) != discovery.pin_hashes(row.pinned):
             raise OrchestratorError(
-                "a grant changed since the proposal was made (an MCP server entry or an agent"
-                " definition); reject it and ask for a new proposal"
+                "a grant changed since the proposal was made (an MCP server entry, an agent"
+                " definition or a prompt file); reject it and ask for a new proposal"
             )
-        _approve(orch, row, pins, private=choice == PRIVATE)
-        discovery.settle(orch.store, project)
-        rel = f".orch/{profiles.FILENAME}"
+        _approve(orch, row, pins, private=choice == PRIVATE, table=table)
+        if rostered:
+            discovery.settle_roster(orch.store, project)
+        else:
+            discovery.settle(orch.store, project)
+        rel = f".orch/{roster.FILENAME if rostered else profiles.FILENAME}"
+        what = "agent roster" if rostered else "profile"
         if choice == PRIVATE:
             extra = (
                 f"\nSpartito wrote {rel} into the main checkout, untracked; the owner keeps it"
-                " out of git. The profile is approved."
+                f" out of git. The {what} is approved."
             )
         else:
             extra = (
-                f"\nThe profile is approved (sha256 {row.sha256}). Have a worker write {rel}"
+                f"\nThe {what} is approved (sha256 {row.sha256}). Have a worker write {rel}"
                 " with exactly this text and commit it through the project's pull request"
                 " flow; until it reaches the main checkout the approved copy applies.\n\n"
                 f"```toml\n{(row.text or '').rstrip()}\n```"
             )
     elif not approving:
-        profiles.reject_proposal(orch.store, row.id)
+        profiles.reject_proposal(orch.store, row.id, *([table] if rostered else []))
     try:
         closed, run_id = decisions.answer(
             orch.store,
@@ -482,10 +522,14 @@ def answer_proposal(orch: Facade, decision_id: int, answer: Any) -> dict[str, An
         )
     except ValueError as exc:
         raise OrchestratorError(str(exc)) from None
-    status = profiles.status(orch.store, row.project, orch.project(row.project).path)
+    path = orch.project(row.project).path
+    if rostered:
+        state = {"roster": roster.safe_status(orch.store, row.project, path).state}
+    else:
+        state = {"profile": profiles.status(orch.store, row.project, path).state}
     return {
         "decision": closed.to_dict(),
         "agent_id": closed.agent_id,
         "run_id": run_id,
-        "profile": status.state,
+        **state,
     }

@@ -770,7 +770,10 @@ def test_a_proposal_opens_a_decision_and_waits(
     shown = status.to_dict()["proposal"]
     assert shown["text"] == PROFILE
     assert shown["grants"]["mcp:.mcp.json:docs-db"]["content"] == MCP["mcpServers"]["docs-db"]
-    assert mcp_server.list_projects()[0]["profile"] == {"state": "proposed"}
+    assert mcp_server.list_projects()[0]["profile"] == {
+        "state": "proposed",
+        "roster": {"state": "none"},
+    }
     assert not (environment / ".orch/project.toml").exists()  # nothing written yet
 
     show = CliRunner().invoke(cli.app, ["project", "profile", "show", project])

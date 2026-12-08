@@ -31,6 +31,7 @@ from .core import credentials as source_credentials
 from .core import mcp as mcp_entries
 from .core import notices as notice_reads
 from .core import profiles as project_profiles
+from .core import roster as project_roster
 from .core import setup as agent_setup
 from .core import state as state_backups
 from .core.dispatch import ORCHESTRATOR_ID as ORCHESTRATOR_ID  # old import path
@@ -63,14 +64,28 @@ class Orchestrator:
     def __init__(self, store: Store | None = None) -> None:
         self.store = store or Store()
         self.store.on_run_end = self.run_ended
+        # What add_project did about each new project's agent roster (roster_note).
+        self.seeded: dict[str, project_roster.Seeded | None] = {}
 
     # -- projects ---------------------------------------------------------
 
     def add_project(
-        self, path: str, name: str | None = None, default_provider: str | None = None
+        self,
+        path: str,
+        name: str | None = None,
+        default_provider: str | None = None,
+        *,
+        roster: str | None = None,
+        proposer: Agent | None = None,
     ) -> Project:
         """Register a repository. `default_provider` must be usable here; None: the first
-        usable one (with none usable, the first supported one; project_note says so)."""
+        usable one (with none usable, the first supported one; project_note says so).
+
+        `roster`: how its agent roster is set up (core/roster.seed_roster): "owner" (the
+        command line, the dashboard) writes the default `.orch/agents.toml` when the
+        repository has none and approves it; "propose" (the orchestrator) writes it and
+        opens a proposal decision recorded for `proposer`; None writes nothing. A
+        repository's own roster is never overwritten. project_note says what was done."""
         try:
             root = git.repo_root(Path(path).expanduser().resolve())
         except git.GitError, FileNotFoundError, NotADirectoryError:
@@ -84,13 +99,17 @@ class Orchestrator:
             chosen = next(iter(providers.PROVIDERS))
         project = Project(name, str(root), git.current_branch(root), chosen)
         with task_sync.project_lock(name):  # no sync of an older registration still writing
-            profiles.delete_project(self.store, name)  # rows an older version's removal left
+            # Rows an older version's removal left: profile and roster approvals.
+            profiles.delete_project(self.store, name)
             mirror.delete_project(self.store, name)  # task sources, link rows and tombstones
-            return self.store.add_project(project)
+            added = self.store.add_project(project)
+        self.seeded[added.name] = project_roster.seed_roster(self, added, roster, proposer)
+        return added
 
     def project_note(self, project: Project) -> str | None:
         """What a person should know about a project right after registering it."""
         notes = [availability.default_note(project.default_provider)]
+        notes.append(self.roster_note(project))
         if not git.has_commits(project.path):
             notes.append(
                 "This repository has no commits yet. The first agent that needs its own "
@@ -99,6 +118,24 @@ class Orchestrator:
                 "main checkout."
             )
         return " ".join(note for note in notes if note) or None
+
+    def roster_note(self, project: Project) -> str | None:
+        """What add_project did about the project's agent roster (in project_note)."""
+        seeded = self.seeded.get(project.name)
+        if seeded is None:
+            return None
+        rel = ".orch/agents.toml"
+        notes = list(seeded.notes)
+        if seeded.wrote and seeded.state == "approved":
+            notes.insert(0, f"Wrote and approved the default agent roster ({rel}, untracked:"
+                         " commit it to share it).")  # fmt: skip
+        elif seeded.wrote and seeded.decision_id is not None:
+            notes.insert(0, f"Wrote the default agent roster ({rel}, untracked); decision"
+                         f" #{seeded.decision_id} asks the owner to approve it.")  # fmt: skip
+        elif seeded.wrote:
+            notes.insert(0, f"Wrote the default agent roster ({rel}, untracked); it applies"
+                         " once the owner approves it.")  # fmt: skip
+        return " ".join(notes) or None
 
     def set_default_provider(self, project: str, provider: str) -> Project:
         """Change the provider a project's new agents get; it must be usable here. Existing
@@ -144,6 +181,19 @@ class Orchestrator:
     profile_drift = project_profiles.profile_drift
     propose_profile = project_profiles.propose_profile
     is_profile_proposal = project_profiles.is_proposal
+
+    # -- the agent roster, .orch/agents.toml (core/roster.py) ---------------
+
+    roster_status = project_roster.roster_status
+    lint_roster = project_roster.lint_roster
+    review_roster = project_roster.review_roster
+    approve_roster = project_roster.approve_roster
+    revoke_roster = project_roster.revoke_roster
+    roster_drift = project_roster.roster_drift
+    roster_history = project_roster.roster_history
+    generate_roster = project_roster.generate_roster
+    init_roster = project_roster.init_roster
+    role_listing = project_roster.role_listing
 
     # -- agents -----------------------------------------------------------
 

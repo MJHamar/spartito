@@ -26,12 +26,14 @@ class Facade(Protocol):
 
     def agent(self, agent_id: str) -> Agent: ...
 
+    def is_lead(self, agent: Agent) -> bool: ...
+
     def create_agent(
         self,
         project_name: str,
         *,
         name: str | None = None,
-        role: str = "worker",
+        role: str | None = None,
         provider: str | None = None,
         model: str | None = None,
         effort: str | None = None,
@@ -174,7 +176,7 @@ def create_agent(
     project_name: str,
     *,
     name: str | None = None,
-    role: str = "worker",
+    role: str | None = None,
     provider: str | None = None,
     model: str | None = None,
     effort: str | None = None,
@@ -198,12 +200,24 @@ def create_agent(
     profile change does not reach it; without one the role's `missing` rule decides (the
     Spartito role with a note, another provider's prompt, or a refusal).
 
+    Under the project's agent roster (roster.py) `role` names an agent of the roster (None:
+    its `default`), whose resolved entry is stored on the agent the same way: its prompt
+    source and grants hold for the agent's life. A `lead_only` agent is started only by the
+    project's lead or the owner (`granter` None).
+
     `branch`: the worktree's branch instead of `orch/<agent id>` (check_branch)."""
     project = orch.project(project_name)
+    role = role or bindings.default_role(project.path)
     try:
         role_def = bindings.load_role(role, project.path)
     except KeyError as exc:
         raise OrchestratorError(str(exc.args[0])) from None
+    lead_only = role_def.binding is not None and role_def.binding.lead_only
+    if lead_only and granter is not None and not _leads(orch, granter, project):
+        raise OrchestratorError(
+            f"agent '{role}' of project '{project.name}' is started by the project's lead"
+            " only: ask the project's lead (`ask_project_lead`)"
+        )
     choice = availability.choose(
         provider,
         [
@@ -221,7 +235,9 @@ def create_agent(
         allowed = ", ".join(providers.get(provider_name).efforts)
         raise OrchestratorError(f"{provider_name} has no effort '{effort}' (use: {allowed})")
     binding, binding_note = None, None
-    if role_def.binding is not None:
+    if role_def.binding is not None and not role_def.binding.defined:
+        binding = role_def.binding  # a roster entry's builtin role or prompt
+    elif role_def.binding is not None:
         takes = getattr(providers.get(provider_name), "project_agents", None)
         own_definition = role_def.binding.definitions.get(provider_name)
         if takes == bindings.WORKTREE and own_definition is not None:
@@ -234,7 +250,14 @@ def create_agent(
             except bindings.Refused as exc:
                 raise OrchestratorError(str(exc)) from None
         binding_note = chosen.note
-        if chosen.definition is None:  # `builtin`: the Spartito role, as without a profile
+        if chosen.definition is None and role_def.binding.rostered:
+            # `builtin`: the entry's Spartito role, with the entry's grants (kept on it)
+            try:
+                role_def = bindings.fallback_role(role_def.binding)
+            except KeyError as exc:
+                raise OrchestratorError(f"{chosen.note}, but {exc.args[0]}") from None
+            binding = role_def.binding
+        elif chosen.definition is None:  # `builtin`: the Spartito role, as without a profile
             try:
                 role_def = roles.load(role, project.path)
             except KeyError:
@@ -288,6 +311,11 @@ def create_agent(
     return agent
 
 
+def _leads(orch: Facade, agent: Agent, project: Project) -> bool:
+    """Whether `agent` leads `project` (a lead_only roster agent's starter)."""
+    return agent.project == project.name and orch.is_lead(agent)
+
+
 def _noted(agent: Agent, note: str | None) -> Agent:
     """The new agent with its provider note, kept for its first run as well."""
     if note:
@@ -321,9 +349,12 @@ def send(
     agent = orch.agent(agent_id)
     orch._check_notify(notify)
     ignored = None
-    if agent.binding is not None:  # a project-bound worker answers in prose
+    stored = bindings.Binding.from_json(agent.binding)
+    if prose(agent):  # a project-bound worker answers in prose
         ignored = SCHEMA_IGNORED if output_schema is not None else None
         output_schema = None
+    elif output_schema is None and role_schema and stored is not None and stored.rostered:
+        output_schema = agent_schema(agent)  # the schema of the entry it was created with
     elif output_schema is None and role_schema:
         project = orch.store.get_project(agent.project) if agent.project else None
         output_schema = orch.role_schema(agent.role, project.path if project else None)
@@ -365,14 +396,15 @@ def spawn(orch: Facade, project_name: str, task: str, **options: Any) -> tuple[A
     notify_mode = options.pop("notify", "each")
     orch._check_notify(notify_mode)
     explicit = output_schema is not None
+    path = orch.project(project_name).path
+    options["role"] = options.get("role") or bindings.default_role(path)
     if options.pop("role_schema", False) and output_schema is None:
         # Resolved before the agent exists, so a broken schema leaves no agent behind. The
         # Spartito role's: a mapped role without a definition for the agent's provider may
         # fall back to it.
-        path = orch.project(project_name).path
-        output_schema = orch.role_schema(options.get("role") or "worker", path)
+        output_schema = orch.role_schema(options["role"], path)
     agent = orch.create_agent(project_name, **options)
-    if agent.binding is not None:
+    if prose(agent):
         if explicit:
             agent.provider_note = "; ".join(filter(None, (agent.provider_note, SCHEMA_IGNORED)))
         output_schema = None
@@ -380,17 +412,52 @@ def spawn(orch: Facade, project_name: str, task: str, **options: Any) -> tuple[A
 
 
 def role_schema(role: str, project_path: str | None) -> dict[str, Any] | None:
-    """The role's default output schema for agent-to-agent handoff (None: free text)."""
+    """The role's default output schema for agent-to-agent handoff (None: free text). Under
+    the project's agent roster: the entry's (its `builtin` role's, or its `output_schema`),
+    looked up in `~/.orchestrator/roles/` and the package, never `.orch/roles/`; a role the
+    roster does not have is refused."""
+    if project_path and bindings.roster_of(project_path) is not None:
+        try:
+            spartito = bindings.load_role(role, project_path)
+        except KeyError as exc:
+            raise OrchestratorError(str(exc.args[0])) from None
+        return _schema_of(spartito, None)
     try:
         spartito = roles.load(role, project_path)
     except KeyError as exc:
         if project_path and bindings.mapping(project_path, role) is not None:
             return None  # a slot only the project's profile defines: prose
         raise OrchestratorError(str(exc.args[0])) from None
+    return _schema_of(spartito, project_path)
+
+
+def _schema_of(role: roles.Role, project_path: str | None) -> dict[str, Any] | None:
     try:
-        return roles.output_schema(spartito, project_path)
+        return roles.output_schema(role, project_path)
     except roles.SchemaError as exc:
         raise OrchestratorError(str(exc)) from None
+
+
+def prose(agent: Agent) -> bool:
+    """Whether the agent answers in prose (an output schema is ignored): a project agent
+    definition on its provider, or a roster prompt without an `output_schema`."""
+    stored = bindings.Binding.from_json(agent.binding)
+    if stored is None:
+        return False
+    takes = getattr(providers.PROVIDERS.get(agent.provider), "project_agents", None)
+    return bindings.answers(stored, agent.provider, takes) == bindings.PROSE
+
+
+def agent_schema(agent: Agent) -> dict[str, Any] | None:
+    """The output schema of a roster agent's entry, as it was created (None: prose)."""
+    stored = bindings.Binding.from_json(agent.binding)
+    if stored is None or prose(agent):
+        return None
+    try:
+        role = bindings.fallback_role(stored) if stored.defined else bindings.entry_role(stored)
+    except KeyError as exc:
+        raise OrchestratorError(str(exc.args[0])) from None
+    return _schema_of(role, None)
 
 
 def lead(

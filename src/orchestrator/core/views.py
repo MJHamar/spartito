@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
-from .. import bindings, capabilities, config, git, notify, settings
+from .. import bindings, capabilities, config, git, notify, providers, settings
 from ..models import MESSAGE, Agent, Project, RunStatus, Usage
 from ..store import Store
 from ..timeline import AgentRuns
@@ -146,8 +146,11 @@ def view(
         },
     }
     stored = bindings.Binding.from_json(agent.binding)
-    if stored is not None:  # a project-bound role: the definitions it was bound to
+    if stored is not None and stored.defined:  # a project-bound role: its definitions
         view["binding"] = stored.summary()
+    if stored is not None and stored.rostered:  # the roster entry it was created with
+        takes = getattr(providers.PROVIDERS.get(agent.provider), "project_agents", None)
+        view["agent"] = stored.agent(bindings.answers(stored, agent.provider, takes))
     if detail:
         view["compact_refusal"] = orch.compact_refusal(agent)
         ended = [r for r in runs if r.id in compactions and not r.status.active]

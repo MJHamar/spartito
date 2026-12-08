@@ -366,6 +366,31 @@ CREATE TABLE IF NOT EXISTS project_profiles (
     decision_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS project_profiles_project ON project_profiles(project, state);
+-- Approvals of project agent rosters, .orch/agents.toml (roster.py): the columns of
+-- project_profiles, with the same states and rules (only a project's latest 'approved' row
+-- counts; a proposal is a 'proposed' row with its decision in decision_id); pins: the pinned
+-- agent definitions and prompt files (discovery.roster_pins). derived_from: the id of the
+-- approval a narrowing derived this one from (NULL: the owner approved it). A table of its
+-- own, not rows of project_profiles, which older code would read as a profile; removing a
+-- project deletes its rows, add_project those an older version left.
+CREATE TABLE IF NOT EXISTS project_rosters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    state TEXT NOT NULL,
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    text TEXT,
+    pins TEXT NOT NULL DEFAULT '{}',
+    known_keys TEXT NOT NULL DEFAULT '[]',
+    version TEXT,
+    created_at TEXT NOT NULL,
+    approved_at TEXT,
+    revoked_at TEXT,
+    decision_id INTEGER,
+    drift_seen TEXT,
+    derived_from INTEGER
+);
+CREATE INDEX IF NOT EXISTS project_rosters_project ON project_rosters(project, state);
 -- The task sources of a project's profile (sources/, core/task_sync.py), one row per project
 -- and source name: config_sha256 the source's table as last synced (a change makes it due);
 -- requested_at: a sync asked for (sync_board, `board sync`), cleared when one runs;

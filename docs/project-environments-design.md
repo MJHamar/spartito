@@ -47,7 +47,7 @@ and the results back; workers know only the project, while Spartito runs their l
 (worktree, turns, cost, notifications). Today the packaged roles give workers Spartito's
 prompt and schema and turn skills and slash commands off
 ([Loadout](configuration.md#loadout)); this design changes that only for projects with an
-approved profile, and §14 *(proposed)* for agents an approved roster gives the project
+approved profile, and §14 *(phase 9 built)* for agents an approved roster gives the project
 environment.
 
 ## 2. Goals and non-goals
@@ -69,8 +69,8 @@ repository (`loadout.toml`, `roles/`, read from the main checkout), and TOML lik
 Spartito on the repository. A user who does not want that gitignores it: Spartito reads it
 from the main checkout (`Project.path`), never from a worktree, so an untracked file works,
 and approval keeps the content in the database (§4), so it applies while the file is missing.
-The agent roster *(proposed)* lives next to it, in `.orch/agents.toml`, with an approval of
-its own (§14).
+The agent roster *(built, phase 9)* lives next to it, in `.orch/agents.toml`, with an
+approval of its own (§14).
 
 ### Schema
 
@@ -80,7 +80,7 @@ its own (§14).
 | `summary` | one paragraph for Maestro (at most 600 characters) |
 | `[environment]` | the inventory: `rules`, `skills`, `commands`, `agents`, `mcp_servers`. Informational for the lead, except `mcp_servers` (§7) |
 | `[conventions]` | free text the lead reads: `branch`, `base`, `pull_requests`, `upstream_updates`, `checks` |
-| `[roles.<slot>]` | a slot (`worker`, `planner`, `reviewer`, `tester`, or a custom role) mapped to a project agent definition per provider (`claude`, `codex`, `opencode`), plus `missing` (§5). An older form once the roster exists: translated into it, ignored under an approved roster (§14, proposed) |
+| `[roles.<slot>]` | a slot (`worker`, `planner`, `reviewer`, `tester`, or a custom role) mapped to a project agent definition per provider (`claude`, `codex`, `opencode`), plus `missing` (§5). An older form now that the roster exists: translated into it by `init`, ignored under an approved roster (§14, built in phase 9) |
 | `[[sources]]` | task sources: `name`, `kind`, `poll`, `credential`, `select`, `status_map`, and the adapter's own keys (§8) |
 | `[board]` | `states`, `precedence`, `on_removed` (§8) |
 
@@ -795,7 +795,7 @@ recommended.
 
 | tool | change |
 |---|---|
-| `list_projects` | adds `profile`: `{state: none\|unapproved\|proposed\|approved\|drift\|reapprove\|unavailable, summary, roles, sources: [{name, ok, last_ok_at}]}`; `ok` and `last_ok_at` built in phase 5a, for a source that has synced, and with `summary`, `roles` and `sources` only when a profile applies; `unavailable` (with `error`, the reason) when the project's profile could not be read at all, so that one project never breaks the listing |
+| `list_projects` | adds `profile`: `{state: none\|unapproved\|proposed\|approved\|drift\|reapprove\|unavailable, summary, roles, sources: [{name, ok, last_ok_at}], roster: {state, agents, held}}` (`roster` built in phase 9: always, `agents` when a roster applies); `ok` and `last_ok_at` built in phase 5a, for a source that has synced, and with `summary`, `roles` and `sources` only when a profile applies; `unavailable` (with `error`, the reason) when the project's profile could not be read at all, so that one project never breaks the listing |
 | `get_project_profile(project)` | built: the effective profile, its state, the drift (Maestro; a lead for its project) |
 | `propose_project_profile(project, toml)` | built: validates, stores, opens the decision (same callers) |
 | `list_roles(project)` | built: mapped slots show their binding per provider |
@@ -843,7 +843,7 @@ Additive only (`store.py`'s `SCHEMA` and `*_ADDED` lists):
 Older code ignores them. A project without an effective profile takes today's paths; a
 test pins its invocation byte for byte.
 
-*(Proposed, §14)*: a new table `project_rosters` (the columns of `project_profiles`, plus
+*(Built, §14, phase 9)*: a new table `project_rosters` (the columns of `project_profiles`, plus
 `derived_from` for a narrowing applied at once), not a `kind` column in `project_profiles`,
 which older code would read as a profile. `agents.binding` holds the resolved roster entry;
 one without `source` is an older binding. An upgrade writes nothing into repositories: a
@@ -894,7 +894,7 @@ Each phase ships on its own and builds on the earlier ones.
 | 6 | Issue trackers and credentials (built) | host-bound credential store, `source credential`, the https-only client, plugin tracker adapters, missing versus refused credentials, shared fetches and the per-host limit | M |
 | 7 | Project MCP servers, Claude (built) | `mcp = project` from pinned entries, the `GRANTS` rule | M |
 | 8 | Project MCP servers, Codex and OpenCode | after the approval-gate decision of [mcp.md](mcp.md#opencode); for OpenCode the private configuration file first | M |
-| 9 | The roster, applied (proposed) | `.orch/agents.toml`, `project_rosters`, the interim, the default and the translation of `[roles]`, the four prompt sources, grants per agent, `project agents` commands (§14) | L |
+| 9 | The roster, applied (built) | `.orch/agents.toml`, `project_rosters`, the interim, the default and the translation of `[roles]`, the four prompt sources, grants per agent, `project agents` commands (§14) | L |
 | 10 | Leads manage the roster (proposed) | `agents` on `propose_project_profile`, narrowing at once, the diff decision, the lead's Agents block, the dashboard (§14) | M |
 
 ## 13. Decided in this design
@@ -917,7 +917,7 @@ Each phase ships on its own and builds on the earlier ones.
   package (§8).
 - **The lead**: cannot be mapped; at most a later prompt addendum (§5). It is not in the
   roster either (§14).
-- **The roster** *(proposed, §14)*: `.orch/agents.toml`, approved on its own; mandatory, with
+- **The roster** *(§14; phase 9 built)*: `.orch/agents.toml`, approved on its own; mandatory, with
   the interim roster (today's lookup) whenever it cannot apply; `[roles.*]` translated, not
   re-approved; leads propose changes through `propose_project_profile`'s `agents`, and only
   narrowing ones apply without the owner.
@@ -926,10 +926,13 @@ Open: the owner's questions on the roster (§14).
 
 ## 14. Project agents: the roster
 
-> **Status: design only.** Everything in this section is *(proposed)*: the file
-> `.orch/agents.toml`, its keys, the table `project_rosters`, the `agents` parameter of
-> `propose_project_profile`, the `spartito project agents` commands and the dashboard's Agents
-> block. Nothing of it exists yet.
+> **Status: phase 9 built** *(see [As built, phase 9](#as-built-phase-9))*: the file
+> `.orch/agents.toml`, its keys, the table `project_rosters`, the states and the interim
+> roster, the four prompt sources, the binding, the grants, `lead_only`, `default`,
+> `list_roles`, `add_project` and the `spartito project agents` commands except `rm`. Still
+> *(proposed)*, phase 10: the `agents` parameter of `propose_project_profile`, narrowing and
+> derived approvals, `project agents rm`, the interim line of the lead's section and the
+> dashboard's Agents block.
 
 ### Why
 
@@ -1028,7 +1031,7 @@ prompts, both with the project's skills, and its own prompt-optimizer from
 `.claude/agents/prompt-optimizer.md`:
 
 ```toml
-# .orch/agents.toml: the agents leads can start in my-app (proposed format)
+# .orch/agents.toml: the agents leads can start in my-app
 version = 1
 default = "implementer"
 
@@ -1263,7 +1266,8 @@ profile. A worker cannot change the roster.
 
 ### Commands and the dashboard
 
-One command group, `spartito project agents` *(proposed)*, which mirrors `project profile`:
+One command group, `spartito project agents` *(built in phase 9, except `rm`)*, which mirrors
+`project profile`:
 
 | command | what it does |
 |---|---|
@@ -1380,11 +1384,64 @@ provider's convention (`Provider.discover`, `project_agents`), and a project's n
 
 | # | title | scope | size |
 |---|---|---|---|
-| 9 | The roster, applied | `.orch/agents.toml`: parser, checks, canonical hash; `project_rosters`; the states and the interim; the default and the translation of `[roles]`; `builtin`, `definition`, `prompt`, `prompt_file` in `bindings`; the extended binding; `skills`, `tools` and the `mcp_servers` filter in the loadout; `lead_only`; `default` and `role = None`; `list_roles` and the spawn reply; `add_project` writing the default; `project agents list\|show\|lint\|init\|approve\|revoke\|drift`; drift at a lead's turn; cleanup | L |
+| 9 | The roster, applied (built) | `.orch/agents.toml`: parser, checks, canonical hash; `project_rosters`; the states and the interim; the default and the translation of `[roles]`; `builtin`, `definition`, `prompt`, `prompt_file` in `bindings`; the extended binding; `skills`, `tools` and the `mcp_servers` filter in the loadout; `lead_only`; `default` and `role = None`; `list_roles` and the spawn reply; `add_project` writing the default; `project agents list\|show\|lint\|init\|approve\|revoke\|drift`; drift at a lead's turn; cleanup | L |
 | 10 | Leads manage the roster | `agents` on `propose_project_profile`; the diff decision; narrowing and derived approvals; `project agents rm`; the lead section's Agents block and its line for `none`; the dashboard's Agents block, the init button and the spawn dialog; docs | M |
 
 Phase 9 alone already fixes the case above: the owner writes the roster and approves it. Phase
 10 lets the lead do it at the user's request.
+
+### As built, phase 9
+
+The modules are as planned: `roster.py` (domain: the file, its checks, the hash, the default,
+the translation, the states, the lookup by path), `core/roster.py` (status, lint, review and
+approval, revocation, drift, `init`, `add_project`'s roster, `list_roles`), the binding and
+the resolution of an entry in `bindings.py`, `discovery.roster_pins`, `roster_drift` and
+`roster_lead_turn_check`, and the server filter in `runner.with_project_servers`. The
+approval rows reuse the profile's functions (`profiles.latest`, `approve`, `propose`, … take
+the table), and a roster proposal's decision is answered by the profile's
+`answer_proposal`, with the same three options and the same refusal when a pin changed
+since. `project_rosters` has `drift_seen` and `derived_from` in its `CREATE TABLE` (a new
+table needs no `*_ADDED` list); `derived_from` stays NULL until phase 10. The worked example
+above is a test fixture (`tests/test_roster.py`) and resolves as described.
+
+Deviations and decisions taken while building it:
+
+- **The facade's `add_project` writes no roster by default.** The interfaces say who calls:
+  `spartito project add` and the dashboard pass the owner's mode (write and approve), the MCP
+  tool the orchestrator's (write and propose, recorded for the orchestrator). Registered
+  through the facade alone, a project has no roster, so the golden tests that pin a
+  profile-less worker's and lead's argv still run roster-less. Run in an agent's turn,
+  `spartito project add` proposes instead of approving; in a `chat` session it writes the
+  file and leaves it `unapproved`.
+- **An entry with a key this version does not know is not applied** (`ignored`, shown by
+  `show` and `lint`), for the reason the design gives for `reapprove`: dropping one key could
+  change what the entry means.
+- **A roster with no `default` and no `worker` agent is an error** of the file, since
+  `spawn_agent` without a role would have nothing to start.
+- **What an entry without grants gets.** A `builtin` entry that grants nothing has exactly
+  its role's frontmatter as its loadout layer, so the default roster's turns are byte for
+  byte those of before (a test runs the golden worker argv under an approved default roster).
+  A `definition`, `prompt` or `prompt_file` entry without `skills` gets `slash_commands =
+  false`, and without `mcp_servers` `mcp = strict`, so that the fallback's
+  `slash_commands = true` grants nothing it does not name.
+- **`lead` and `orchestrator`** stay startable under a roster, looked up as always, and are
+  not listed by `list_roles`. A home role with the name of a roster agent is shadowed.
+- **`spawn_agent`'s `role`** defaults to `""` rather than `None`, which keeps the tool listing
+  6 characters smaller instead of larger; `""` means the roster's `default`. `spartito spawn
+  -r` and the dashboard default to it as well. `spartito spawn` now always passes the calling
+  agent as the granter, so `lead_only` holds on the command line in an agent's turn.
+- **The lead's section.** The Agents block is built: in a profiled project it replaces the
+  mapped slots when the roster applies (with one line, "the default agent roster", for the
+  default), and an approved roster that is not the default gives a project without a profile
+  a section of its own (the agents and short rules). The line for the interim and `none`
+  ("propose a roster with `agents`") waits for phase 10, which adds that parameter.
+- **`init` and `[roles.*]`.** A slot with `missing = builtin` whose Spartito role does not
+  exist is translated with `missing = refuse` (listed as left out). A `.orch/roles/` file's
+  `tools` and `worktree: false` are carried into its entry; a schema that lives in
+  `.orch/roles/` is dropped (the entry answers in prose), and a lead role is left out.
+- **The answer of a moved agent** follows its binding per provider: a `definition` entry that
+  falls back to its `builtin` role on a provider answers with that role's schema there.
+- Codex and OpenCode still skip the project's MCP servers (phase 8), with the note of phase 7.
 
 ### Open questions for the owner
 

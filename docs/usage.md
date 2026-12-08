@@ -19,6 +19,7 @@ lists as `#12`. *Project lead* or *lead* is the agent with role `lead` of a proj
 | `spartito project provider <project> <provider>` | the provider of a project's new agents |
 | `spartito project discover <project>` | what the repository defines for coding agents: agent definitions, skills, commands, rules files, MCP servers, task files |
 | `spartito project profile <project>` | the project profile `.orch/project.toml`: show, `lint`, `approve`, `revoke`, `drift` |
+| `spartito project agents <project>` | the agent roster `.orch/agents.toml`: list, `show`, `lint`, `init`, `approve`, `revoke`, `drift` |
 | `spartito providers` | which provider CLIs (Claude Code, Codex, OpenCode) this machine can run |
 | `spartito capabilities` | capabilities such as Claude in Chrome: list, `on`/`off`/`inherit` per level, `show` an agent's |
 | `spartito mcp` | MCP servers added in Spartito: list, `show`, `add`, `remove`, `on`/`off`/`inherit` per level |
@@ -69,6 +70,14 @@ spartito project profile lint NAME
 spartito project profile approve NAME [--yes|-y]
 spartito project profile revoke NAME
 spartito project profile drift NAME [--json]
+spartito project agents NAME [--json]
+spartito project agents list NAME [--json]
+spartito project agents show NAME [AGENT] [--json]
+spartito project agents lint NAME
+spartito project agents init NAME|--all [--yes|-y]
+spartito project agents approve NAME [--yes|-y]
+spartito project agents revoke NAME
+spartito project agents drift NAME [--json]
 ```
 
 - `add` registers the git repository containing `PATH` (default: the current directory). The
@@ -78,7 +87,11 @@ spartito project profile drift NAME [--json]
   moment becomes the project's base branch. The output names both:
   `added my-app  /home/dev/src/my-app  (base branch: main, provider: claude)`. A repository
   without commits is accepted with a note: the first agent that needs a worktree creates an
-  empty initial commit, and worktree agents only see committed files.
+  empty initial commit, and worktree agents only see committed files. When the repository
+  has no agent roster, `add` writes the default one (`.orch/agents.toml`, untracked: commit
+  it to share it), approves it and prints it; run in an agent's turn it is proposed to you
+  instead. A repository that has a roster of its own is never overwritten: it stays
+  `unapproved` until you approve it (`project agents approve`).
 - `provider` changes the provider of the project's new agents; it must be available here.
   Existing agents keep theirs, and a note lists those on another provider;
   `spartito model AGENT --provider` moves one
@@ -170,6 +183,41 @@ spartito project profile drift NAME [--json]
     keep it out of git (`.gitignore` or `.git/info/exclude`); `reject`, or any other answer, rejects it and
     reaches the proposer as written. An approval is refused when an MCP server entry or agent
     definition changed after the proposal was made.
+- `agents` works with the project's agent roster, `.orch/agents.toml` in the project's main
+  checkout: the agents its leads can start, each with its prompt and grants
+  ([configuration.md](configuration.md#agent-roster)). It is approved as the profile is, on
+  its own.
+  - `agents NAME` (or `agents list NAME`) shows the roster's state and one line per agent:
+    its source (`builtin:worker`, `definition`, `prompt`, `prompt_file`), its grants
+    (`skills`, `mcp …`), `prose` when it answers in prose, `lead-only`, and its description;
+    then the owner's home roles it does not shadow (`home`). The states are the profile's:
+    `approved`, `drift` (the approved copy applies), `reapprove` (an agent with a key that
+    was unknown when it was approved is held until you approve again), `unapproved`,
+    `proposed`, `none` and `unavailable` (it cannot be read). In the last four the **interim
+    roster** applies, which is the lookup of before: `.orch/roles/`, your home roles, the
+    packaged roles and a profile's `[roles.*]`; its lines say `interim`.
+  - `agents show NAME [AGENT]` shows each entry in full: its source and resolved prompt (the
+    pinned text of a prompt file, a definition's pin, a Spartito role's file), its grants and
+    defaults, then the approvals before. `--json` shows everything.
+  - `agents lint NAME` checks the file: names (lowercase letters, digits, `-` and `_`;
+    `lead`, `orchestrator` and `default` refused), exactly one prompt source per agent, the
+    keys and their values, control and invisible characters (only an inline `prompt` may hold
+    a tab or a line break), a prompt at most 8000 characters. It warns about keys this
+    version does not know (their agents are not applied), a `builtin` role this machine does
+    not have, and a profile's older `[roles.*]`. It exits with 1 on errors.
+  - `agents init NAME` writes the generated roster when the project has none: Spartito's
+    `worker`, `planner`, `reviewer` and `tester`, with an approved profile's `[roles.*]`
+    and the project's `.orch/roles/` files translated into entries. It shows the text, what
+    it translated and what it left out (a lead role, a schema in `.orch/roles/`), writes it
+    untracked and approves it after you confirm (`--yes` skips the question). `--all` does
+    it for every project without a roster file.
+  - `agents approve NAME` shows the file and every definition and prompt file it pins, asks
+    first, and approves exactly what it showed. `agents revoke NAME` drops the approval: the
+    interim roster applies again, and running agents keep what they were created with.
+    `init`, `approve` and `revoke` are the owner's alone, as for the profile.
+  - `agents drift NAME` reports a changed, missing or invalid file and changed or vanished
+    pins. A lead's turn checks it cheaply, as for the profile, and opens one decision per new
+    drift.
 
 ### Providers
 
@@ -344,7 +392,9 @@ spartito send AGENT MESSAGE [--after AGENT_OR_RUN ...]
 
 - `spawn` starts a new agent and returns at once, printing its id, run id and working
   directory. `TASK` must be self-contained: the agent knows nothing else. Defaults: role
-  `worker`, the role's provider or else the project's, the tier's model and effort, a worktree
+  `worker` (in a project with an approved agent roster, `-r` names one of its agents and
+  defaults to the roster's `default`; `spartito project agents PROJECT` lists them), the
+  role's provider or else the project's, the tier's model and effort, a worktree
   if the role works in one. A `--provider` that is not available here is refused, naming the
   available ones; a default that is not available falls back to the first available provider,
   and `spawn` prints a `note: …` line that says so

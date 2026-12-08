@@ -55,6 +55,9 @@ LEAD_EXTRA_CHARS["sync_board"] = 249
 # Resolving a sync conflict: update_board_item's `resolve` and its words (122).
 LEAD_EXTRA_BUDGET += 122
 LEAD_EXTRA_CHARS["update_board_item"] = 122
+# The agent roster: spawn_agent's `role` defaults to "" (the roster's default agent), not
+# "worker" (-6).
+LEAD_EXTRA_CHARS["spawn_agent"] -= 6
 # Master's add_project and ask_project_lead as listed (560 + 712): only the orchestrator gets
 # them since the provider choice (they always refused other agents). Taken off master's
 # listing, not off what is new: the budget above still limits what every agent pays.

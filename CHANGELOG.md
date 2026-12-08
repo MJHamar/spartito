@@ -9,6 +9,22 @@ chosen is in the
 
 ### Added
 
+- The agent roster: a project's `.orch/agents.toml` lists the agents its leads can start, each
+  with one prompt source (a Spartito role with `builtin`, the project's agent definitions with
+  `definition`, an inline `prompt` or a pinned `prompt_file`) and what it gets (`skills`, a
+  selection of the approved profile's `mcp_servers`, `tools`, `lead_only`, defaults such as
+  `model` and `effort`). It is approved on its own, like the profile (canonical hash, pins,
+  latest approval only, drift raised at a lead's turn). `spartito project agents NAME` lists it,
+  with `show`, `lint`, `init NAME|--all` (writes the default, translating a profile's
+  `[roles.*]` and `.orch/roles/` files), `approve`, `revoke` and `drift`. `spartito project
+  add` and the dashboard write and approve the default roster (Spartito's worker, planner,
+  reviewer and tester) when the repository has none; the orchestrator's `add_project` proposes
+  it as a decision. Under an approved roster `spawn_agent`'s `role` names one of its agents
+  (without one, the roster's `default`), `list_roles` lists them with their sources, and the
+  spawn reply says which entry the agent got; your home roles stay usable beside it, while
+  packaged roles it omits and unlisted `.orch/roles/` files cannot be started. Without an
+  approved roster nothing changes: the interim roster is the role lookup of before.
+
 - The project profile, read-only: a repository can describe its environment in
   `.orch/project.toml` (summary, rules, skills, agent definitions, MCP servers, conventions,
   role mapping, task sources). `spartito project profile NAME` shows its state, `lint` checks

@@ -44,6 +44,7 @@ LAYERS = {
     "discovery": "domain",  # a project's own environment: discovery, pins, drift
     "bindings": "domain",  # project-bound roles: a profile's mapping, pinned definitions
     "lead_env": "domain",  # a profiled project's lead: its Project environment section
+    "roster": "domain",  # the project's agent roster (.orch/agents.toml) and its approval
     "sources": "domain",  # task-source adapters, their registry and the board's mirror rule
     "store": "infra",
     "git": "infra",

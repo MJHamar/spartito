@@ -61,6 +61,16 @@ to its own agent definitions: such a **project-bound** agent runs the project's 
 inside a short workspace frame, answers in prose and knows nothing of Spartito
 ([configuration.md](configuration.md#project-bound-roles)).
 
+**Roles and the roster.** A role is a prompt file: Spartito's own, or yours in
+`~/.orchestrator/roles/`. A project's **agent roster** (`.orch/agents.toml`, approved by you)
+is the list of the agents that can be started in that project, each named by the project and
+built from a source: a Spartito role (`builtin`), the project's agent definitions, or a
+prompt the project wrote, plus what it is given (the project's skills, some of the
+profile's MCP servers). `spawn_agent`'s `role` names a roster agent there, and its
+`default` is what starts without one. Your home roles stay usable beside it. A project
+without an approved roster runs on the interim roster, which is the role lookup of before
+([configuration.md](configuration.md#agent-roster)).
+
 An agent's system prompt is its role prompt plus two sections that Spartito adds, even when
 the role file is your own: `Attribution` and `Context` (a project-bound agent gets
 `Attribution` and a `Workspace` frame instead of `Context`). The `Context` section gives the agent's

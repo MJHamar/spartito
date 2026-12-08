@@ -148,7 +148,10 @@ src/orchestrator/
     code_view.py     an agent's worktree, read-only: changed files, patches, files, contents
     state.py         backups of the state: making, listing and restoring them
     profiles.py      the project profile: showing, checking, discovering, proposing,
-                     approving and revoking it, drift
+                     approving and revoking it, drift; answering a profile's or a roster's
+                     proposal
+    roster.py        the agent roster: its status, lint, approval and revocation, drift,
+                     `init`, the roster add_project writes or proposes, list_roles
     task_sync.py     where task sources sync: the child process killed at its deadline,
                      its lock, requests, the dashboard server's timer, shared fetches,
                      refused credentials
@@ -181,13 +184,17 @@ src/orchestrator/
                    approvals, proposals and what applies
   discovery.py     a project's own environment: discovery, the pins of an approval with
                    their canonical forms, drift and the check at a lead's turn
+  roster.py        the agent roster (.orch/agents.toml): its checks, canonical hash, the
+                   default and the translation of [roles] and .orch/roles/, the states and
+                   the interim roster; approvals in their own table
   sources/         task sources: __init__.py (the registry, `BUILTIN`, `ORCH_SOURCES`),
                    base.py (the read-only adapter protocol), markdown.py (`markdown-table`),
                    mirror.py (what sources said, the merge rule, tombstones), http.py
                    (the https-only client, the per-host limit), credentials.py
                    (host-bound credentials and their bindings); tracker adapters are plugins
-  bindings.py      project-bound roles: a profile's role mapping, the pinned definitions
-                   an agent is bound to and what each provider's turn gets of them
+  bindings.py      project-bound roles: a profile's role mapping, a roster entry resolved
+                   into a role, the binding an agent keeps, and what each provider's turn
+                   gets of it
   decisions.py     decisions
   keep_awake.py    sleep inhibitor
   keychain.py      the OS keychain (`security`, `secret-tool`) for task-source credentials

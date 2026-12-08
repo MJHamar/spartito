@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import config, decisions, git, profiles, providers
+from . import config, decisions, git, profiles, providers, roster
 from .models import Agent, Project
 from .providers import scan
 from .sources.markdown import heading, row, rule_row
@@ -288,6 +288,66 @@ def pins(profile: dict[str, Any], project_path: str | Path) -> dict[str, Any]:
     }
 
 
+def _definition_pin(
+    root: Path, inventory: scan.Inventory, provider: str, name: str
+) -> dict[str, Any] | None:
+    item = next(
+        (
+            i
+            for i in inventory.items
+            if i.kind == scan.AGENT and i.provider == provider and i.name == name
+        ),
+        None,
+    )
+    return _pin(root, item) if item else None
+
+
+def roster_pins(data: dict[str, Any], project_path: str | Path) -> dict[str, Any]:
+    """The pins of an agent roster (roster.py): `entries` for each agent definition an
+    entry's `definition` names (`agent:<provider>:<name>`, with the `agents` that name it)
+    and each `prompt_file` (`prompt:<path>`, canonical as a Markdown definition); `missing`
+    those not found or not pinned; `inventory` as for a profile. A `builtin` and an inline
+    `prompt` pin nothing: the one is Spartito's or the owner's, the other is in the
+    roster's own hash."""
+    root = Path(project_path)
+    inventory = _items(root)
+    entries: dict[str, Any] = {}
+    missing: list[str] = []
+    agents = data.get("agents") if isinstance(data.get("agents"), dict) else {}
+    for agent, table in agents.items():
+        if not isinstance(table, dict):
+            continue
+        for provider, name in (table.get("definition") or {}).items():
+            if not isinstance(name, str):
+                continue
+            key = f"agent:{provider}:{name}"
+            if key in entries:
+                entries[key]["agents"] = sorted({*entries[key]["agents"], agent})
+                continue
+            pin = _definition_pin(root, inventory, provider, name)
+            if pin is None:
+                missing.append(key)
+            else:
+                entries[key] = {**pin, "provider": provider, "name": name, "agents": [agent]}
+        path = table.get("prompt_file")
+        if isinstance(path, str):
+            key = f"prompt:{path}"
+            if key in entries:
+                entries[key]["agents"] = sorted({*entries[key]["agents"], agent})
+                continue
+            pin = _pin_file(root, scan.Item(scan.AGENT, "", path)) if scan.relative(path) else None
+            if pin is None:
+                missing.append(key)
+            else:
+                entries[key] = {**pin, "agents": [agent]}
+    return {
+        "version": PINS_VERSION,
+        "entries": entries,
+        "missing": sorted(set(missing)),
+        "inventory": sorted({item.id for item in inventory.items if item.kind in WATCHED}),
+    }
+
+
 def pin_hashes(pinned: dict[str, Any]) -> dict[str, str | None]:
     """key -> sha256 of a pins record (None for a missing one): what an approval shown to
     the owner granted, to compare with the pins at the time of approving."""
@@ -502,3 +562,66 @@ def lead_turn_check(
     )
     decision = decisions.record(store, agent, question, None, recommendation)
     return f"profile drift: {listed} (decision #{decision.id})"
+
+
+# -- the agent roster's drift (roster.py) ----------------------------------------------
+
+
+def roster_drift(
+    store: Store, project: Project, quick: bool = False, budget: float | None = None
+) -> Drift:
+    """How the project differs from its approved agent roster: the file (changed, missing,
+    invalid) and each pinned definition and prompt file, as for a profile (drift)."""
+    deadline = time.monotonic() + (budget if budget is not None else 3600.0)
+    found = roster.status(store, project.name, project.path)
+    approval = found.approval
+    report = Drift(project.name, found.state, approval is not None, quick=quick)
+    if approval is None:
+        return report
+    if found.drift:
+        report.add("file", found.drift, f".orch/{roster.FILENAME}", FILE_WHY[found.drift],
+                   found.file.sha256 or "")  # fmt: skip
+    _check_pins(Path(project.path), approval.pinned, report, deadline, quick)
+    return report
+
+
+def settle_roster(store: Store, project: Project) -> None:
+    """settle, for the roster's approval that counts."""
+    approval = roster.latest(store, project.name)
+    if approval is not None:
+        found = roster_drift(store, project, quick=True, budget=LEAD_CHECK_SECONDS)
+        profiles.set_seen(store, approval.id, sorted(found.marks), roster.TABLE)
+
+
+def roster_lead_turn_check(
+    store: Store, agent: Agent, project: Project, budget: float = LEAD_CHECK_SECONDS
+) -> str | None:
+    """lead_turn_check, for the agent roster: a drift of its file or its pins not seen
+    before raises one decision; the line to log, None when there is nothing new."""
+    approval = roster.latest(store, project.name)
+    if approval is None:
+        return None
+    found = roster_drift(store, project, quick=True, budget=budget)
+    marks, seen = found.marks, approval.seen
+    new = marks - seen
+    profiles.set_seen(
+        store, approval.id, sorted(marks if found.complete else marks | seen), roster.TABLE
+    )
+    if not new:
+        return None
+    fresh = [line for item, line in zip(found.items, found.lines(), strict=True)
+             if f"{item['kind']}:{item['what']}:{item['key']}:{item['mark']}" in new]  # fmt: skip
+    listed = "; ".join(fresh)
+    question = (
+        f"The agent roster of '{project.name}' drifted from its approval: {listed}. The"
+        " approved copy applies until it is approved again."
+    )
+    if len(question) > decisions.QUESTION_CHARS:
+        question = question[: decisions.QUESTION_CHARS - 1] + "…"
+    cli = config.CLI_NAME
+    recommendation = (
+        f"Check `{cli} project agents drift {project.name}`; approve the current state with"
+        f" `{cli} project agents approve {project.name}`, or have the change undone."
+    )
+    decision = decisions.record(store, agent, question, None, recommendation)
+    return f"roster drift: {listed} (decision #{decision.id})"

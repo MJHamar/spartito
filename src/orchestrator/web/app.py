@@ -274,9 +274,11 @@ def browse(orch: Orchestrator, request: Request, body: dict) -> dict[str, Any]:
 
 
 def add_project(orch: Orchestrator, request: Request, body: dict) -> dict[str, Any]:
-    """`provider`: the project's default; missing or null: the first available one."""
+    """`provider`: the project's default; missing or null: the first available one. The
+    dashboard is the owner's: the default agent roster is written and approved when the
+    repository has none."""
     project = orch.add_project(
-        required(body, "path"), optional(body, "name"), optional(body, "provider")
+        required(body, "path"), optional(body, "name"), optional(body, "provider"), roster="owner"
     )
     return {**asdict(project), "note": orch.project_note(project)}
 
@@ -322,7 +324,7 @@ def spawn_agent(orch: Orchestrator, request: Request, body: dict) -> dict[str, A
         required(body, "project"),
         required(body, "task"),
         name=optional(body, "name"),
-        role=optional(body, "role") or "worker",
+        role=optional(body, "role") or None,  # None: the project roster's default
         provider=optional(body, "provider"),
         model=optional(body, "model"),
         effort=optional(body, "effort"),

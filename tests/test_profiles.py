@@ -443,12 +443,13 @@ def test_list_projects_shows_a_compact_profile(
 
     listed = {entry["name"]: entry["profile"] for entry in mcp_server.list_projects()}
 
-    assert listed["other"] == {"state": "none"}
+    assert listed["other"] == {"state": "none", "roster": {"state": "none"}}
     assert listed[project] == {
         "state": "approved",
         "summary": "Python web service. One PR per ticket.",
         "roles": {"worker": ["claude", "codex"]},
         "sources": [{"name": "tasks"}, {"name": "tracker"}],
+        "roster": {"state": "none"},
     }
     write(repo, PROFILE + "\n# x\n[later]\na = 1\n")
     assert mcp_server.list_projects()[0]["profile"]["state"] == "drift"
@@ -464,7 +465,11 @@ def test_a_hostile_profile_breaks_neither_the_listing_nor_the_cli(
 
     listed = {entry["name"]: entry["profile"] for entry in mcp_server.list_projects()}
 
-    assert listed == {project: {"state": "unapproved"}, "other": {"state": "none"}}
+    none = {"state": "none"}
+    assert listed == {
+        project: {"state": "unapproved", "roster": none},
+        "other": {"state": "none", "roster": none},
+    }
     assert mcp_server.get_project_profile(project)["file"]["errors"]
     result = CliRunner().invoke(cli.app, ["project", "profile", "lint", project])
     assert result.exit_code == 1 and type(result.exception) is SystemExit  # no traceback
@@ -486,7 +491,7 @@ def test_one_unreadable_profile_does_not_break_the_listing(
     listed = {entry["name"]: entry["profile"] for entry in mcp_server.list_projects()}
 
     assert listed[project] == {"state": "unavailable", "error": "PermissionError: denied"}
-    assert listed["other"] == {"state": "none"}
+    assert listed["other"] == {"state": "none", "roster": {"state": "none"}}
 
 
 def test_get_project_profile_for_the_orchestrator_and_a_scoped_lead(
@@ -689,7 +694,7 @@ def test_a_profile_that_cannot_be_hashed_is_an_error_of_the_file(
     assert status.state == "unapproved" and error in status.file.errors[0]
     assert error in mcp_server.get_project_profile(project)["file"]["errors"][0]
     listed = {entry["name"]: entry["profile"] for entry in mcp_server.list_projects()}
-    assert listed[project] == {"state": "unapproved"}
+    assert listed[project] == {"state": "unapproved", "roster": {"state": "none"}}
     result = CliRunner().invoke(cli.app, ["project", "profile", "lint", project])
     assert result.exit_code == 1 and error in result.output
     assert type(result.exception) is SystemExit  # no traceback

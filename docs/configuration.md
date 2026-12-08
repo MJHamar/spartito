@@ -475,9 +475,11 @@ turn:
 
 ## Roles
 
-A role is a Markdown file: frontmatter, then the prompt. A role the project's approved profile
-maps wins over all of these ([Project-bound roles](#project-bound-roles)). Lookup order, first
-hit wins:
+A role is a Markdown file: frontmatter, then the prompt. In a project with an approved
+[agent roster](#agent-roster) the roster says which agents exist and what each runs, and the
+lookup below is only the **interim roster**, which applies while no roster does. A role the
+project's approved profile maps wins over all of these ([Project-bound roles](#project-bound-roles)).
+Lookup order, first hit wins:
 
 1. `<project>/.orch/roles/<name>.md`
 2. `~/.orchestrator/roles/<name>.md`
@@ -617,6 +619,83 @@ for a Codex lead the loadout changes nothing, and the section tells the lead tha
 your own are not the project's. Without an approved profile the lead's turn is exactly as
 before.
 
+## Agent roster
+
+A project's **agent roster**, `<project>/.orch/agents.toml`, is the list of the agents its
+leads can start, each with its prompt and the project environment it gets. It is read from
+the main checkout, like the profile, and approved on its own, with the same machinery: a hash
+of its canonical form, pins, only the latest approval counting, drift, `reapprove`
+([usage.md](usage.md#projects)). Every project has one in effect: while no roster applies
+(`none`, `unapproved`, `proposed`, `unavailable`) the **interim roster** does, which is the
+lookup of [Roles](#roles) as it always was. `spartito project add` writes and approves the
+default roster when the repository has none; `spartito project agents init` writes it for a
+project registered before.
+
+```toml
+version = 1
+default = "implementer"   # what spawn_agent starts without a role (default: worker)
+
+[agents.implementer]
+description = "Implements one task with the project's skills."
+builtin = "worker"        # Spartito's worker prompt, schema and Context
+skills = true             # the project's skills and slash commands
+mcp_servers = ["docs-db"] # of the approved profile's servers
+
+[agents.reviewer]
+builtin = "reviewer"
+
+[agents.prompt-optimizer]
+definition = { claude = "prompt-optimizer" }   # .claude/agents/prompt-optimizer.md, pinned
+missing = "portable"
+lead_only = true
+
+[agents.release-notes]
+prompt = "You write release notes for my-app. ..."
+tools = "Bash,Read,Edit,Glob,Grep"
+```
+
+A name is lowercase letters, digits, `-` and `_`, starting with a letter; `lead`,
+`orchestrator` and `default` are refused (the lead is never in the roster). Each entry has
+exactly one prompt source:
+
+| source | what runs | answers |
+|---|---|---|
+| `builtin = "<role>"` | a Spartito role: `~/.orchestrator/roles/<role>.md`, else the packaged one (never `.orch/roles/`), with `Attribution` and `Context`; read at each turn | the role's schema, or `output_schema` |
+| `definition = { claude = "…", codex = "…" }` | the project's agent definitions, pinned at approval, inside the workspace frame ([Project-bound roles](#project-bound-roles)); `missing` (`builtin` with a `builtin` fallback role, `portable` or `refuse`) decides where there is none | prose |
+| `prompt = "…"` | the inline text (at most 8000 characters) inside the workspace frame, with `Attribution`, on every provider | prose, or `output_schema` |
+| `prompt_file = ".orch/…md"` | a Markdown file under `.orch/`, pinned at approval (of its frontmatter only `description` is read) | prose, or `output_schema` |
+
+The other keys: `description`; `skills` (`true`: on Claude `slash_commands = true`, `Skill`
+added to a listed `tools` and `setting_sources = project,local`, so only the project's skills
+and commands load; Codex reads the repository's skills, and your own, whatever it says;
+on OpenCode it allows them, as `opencode_user_config = true` does anyway); `mcp_servers`
+(`"all"` or a list of the MCP servers the approved profile grants: `mcp = project` filtered to
+those, on Claude; a server the profile does not grant is never given); `tools` (the loadout's
+syntax); `provider`, `model`, `effort` (defaults for new agents, as a role's); `output_schema`;
+`worktree`; `lead_only` (`true`: only the project's lead, or you on the command line, starts
+it; others are told to ask the lead). An entry grants nothing it does not name: a `prompt`,
+`prompt_file` or `definition` entry without `skills` gets `slash_commands = false` and
+`mcp = strict`, and a `builtin` entry without grants runs exactly as its role.
+
+Under a roster that applies (`approved`, `drift`, `reapprove`):
+
+- **Which agents exist** is the roster, plus your home roles (`~/.orchestrator/roles/`) that
+  it does not shadow, listed as `home` without project grants. A packaged role it omits and
+  an unlisted `.orch/roles/<name>.md` cannot be started: a project-authored prompt runs only
+  once pinned, through `prompt_file`. `lead` and `orchestrator` are looked up as always.
+- **The prompt** comes from the entry, so the roster supersedes `.orch/roles/` as a lookup
+  directory, and a profile's `[roles.*]` is ignored (`init` translates it; `lint` warns).
+- **The loadout**: the entry's grants take the place of the role's frontmatter in the
+  [`loadout.toml` precedence](#overrides-loadouttoml), whose tables are named by the
+  roster's agent names.
+- **The binding**: an agent keeps the entry it was created with (prompt source, pinned text,
+  grants) for its life, also after the roster changes or is revoked.
+
+The lead's `Project environment` section lists the roster's agents (name, source, grants,
+`prose`, `lead-only`, description) when the roster is not the default one; an approved roster
+that is not the default gives a project without a profile such a section too. Details:
+[the design](project-environments-design.md#14-project-agents-the-roster).
+
 ## Providers and permissions
 
 A new agent's provider is, first hit wins: `--provider` (or `provider` in `spawn_agent` and
@@ -677,7 +756,7 @@ The main files under `~/.orchestrator/` (or `$ORCH_HOME`):
 
 | path | contents |
 |---|---|
-| `orch.db` | the SQLite database: projects, agents, turns, events, settings, budgets, board, decisions, notices, project profile approvals |
+| `orch.db` | the SQLite database: projects, agents, turns, events, settings, budgets, board, decisions, notices, project profile and agent roster approvals |
 | `worktrees/<project>/<agent-id>/` | agents' worktrees |
 | `workspace/` | the orchestrator's working directory |
 | `roles/`, `loadout.toml` | your roles and loadout overrides |

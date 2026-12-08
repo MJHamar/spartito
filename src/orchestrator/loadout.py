@@ -247,13 +247,16 @@ def resolve(
     project_path: str | Path | None = None,
     warn: Callable[[str], None] | None = None,
     profiled: bool = False,
+    known: set[str] | None = None,
 ) -> Loadout:
     """The loadout an agent with this role runs with. Raises LoadoutError.
 
     Tables naming no known role are ignored (a home-level file may name a role that exists
     only in another project) and reported through `warn`. `profiled`: the project has a
     profile the owner approved (lead_env.applies), under which its own files may ask for
-    `mcp = project` (APPROVED_GRANTS).
+    `mcp = project` (APPROVED_GRANTS). `known`: the names tables may have (the agents of
+    the project's roster and the roles besides it, bindings.known_names); None: the roles
+    of roles.available.
     """
     from . import roles  # roles imports KEYS from here
 
@@ -262,7 +265,6 @@ def resolve(
         files.append(Path(project_path) / ".orch" / FILENAME)
     files.append(config.home() / FILENAME)
     layers: list[tuple[str, dict[str, Any]]] = []
-    known: set[str] | None = None
     for path in files:
         tables = load_file(path)
         if warn and set(tables) - {DEFAULT_TABLE, role.name}:

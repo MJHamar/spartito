@@ -5,7 +5,9 @@ Lookup order, first hit wins:
 
 A slot the project's approved profile maps wins over all of them (bindings.load_role): a
 project-bound role, with no prompt or schema of Spartito's; the agent runs the project's own
-pinned definition inside a workspace frame (runner.py).
+pinned definition inside a workspace frame (runner.py). Under a project's approved agent
+roster (roster.py) the roster says which agents exist and what each runs, and this lookup is
+the one of a `builtin` entry without `.orch/roles/` (bindings.load_role).
 
 Frontmatter keys (all optional):
   description  one line shown in listings
@@ -56,6 +58,8 @@ class Role:
     binding: Binding | None = None
     # For a bound agent's turn: the definition it runs with and how (bindings.Choice).
     definition: Choice | None = None
+    # A default effort for new agents (an agent roster's entry, roster.py); None: none.
+    effort: str | None = None
 
 
 class SchemaError(Exception):
