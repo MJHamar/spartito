@@ -49,7 +49,7 @@ Spartito's.
 |---|---|
 | `list_projects()` | projects with their number of agents and `profile`: its `state`, and of an applying profile the `summary`, the mapped `roles` with their providers and the `sources` by name; a profile that cannot be read at all shows `unavailable` with an `error`, and the other projects are listed as usual |
 | `get_project_profile(project)` | the project profile: `state`, the file (path, sha256, errors, unknown keys), the approval with its pins, `applies` (`file` or `approval`), `drift`, held keys, the `profile` that applies and a `proposal` waiting for a decision ([configuration.md](configuration.md#project-profile)); a lead its own project only |
-| `propose_project_profile(project, toml)` | propose a profile (the text of `.orch/project.toml`, drafted from what `spartito project discover` lists) to the owner: checked (one with errors is refused), stored, and asked as a decision whose answer approves it (committed by a worker, or kept private) or rejects it; a newer proposal supersedes an open one ([usage.md](usage.md#projects)); the orchestrator, or a lead for its own project |
+| `propose_project_profile(project, toml, agents)` | exactly one of the two. `toml`: propose a profile (the text of `.orch/project.toml`, drafted from what `spartito project discover` lists) to the owner: checked (one with errors is refused), stored, and asked as a decision whose answer approves it (committed by a worker, or kept private) or rejects it; a newer proposal supersedes an open one ([usage.md](usage.md#projects)). `agents`: changes to the agent roster, `{name: entry}` (the whole entry, no merge) or `{name: null}` to remove one, and `"default": name`; applied to the waiting roster proposal, else the approved roster, else the file, else the default, then rendered, checked and pinned. One that only narrows applies at once (`applied`, `narrowing: true`, a `next` that says whether a worker must commit the file); anything else is a proposal with a diff decision. The reply: `proposal` or `applied`, `decision_id`, `sha256`, `narrowing`, `diff` (`widens`, `narrows`, `other`), `grants`, `not_found`, `superseded_decisions` ([configuration.md](configuration.md#agent-roster)). The orchestrator, or a lead for its own project |
 | `add_project(path, name, default_provider)` | register a repository; `default_provider` must be available (default: the first available one) (orchestrator only) |
 | `set_project_provider(project, provider)` | the provider of a project's new agents; it must be available, existing agents keep theirs (orchestrator only) |
 | `remove_project(project, confirm)` | unregister a project with its settings, budget, board items and decisions; archived agents with safe work deleted only with `confirm`: their ids, as the first reply names them (orchestrator only) |
@@ -258,7 +258,10 @@ Spartito records two kinds of decision itself, both for the project's lead (or t
 orchestrator that proposed). A **profile proposal** (`propose_project_profile`) offers
 `approve and commit`, `approve, keep private` and `reject`; the answer also approves or
 rejects the proposal, and an approval for a commit adds to the lead's message the exact text
-a worker is to commit ([usage.md](usage.md#projects)). A **profile drift** found at the start
+a worker is to commit ([usage.md](usage.md#projects)). A **roster change** (its `agents`)
+that does not only narrow the approved roster is such a proposal too, asking
+`Change the agent roster of 'my-app' (sha256 …)? Widens: … Narrows: … Other: …`; one that
+only narrows opens no decision and leaves an info event in the proposer's log. A **profile drift** found at the start
 of a lead's turn (a changed profile file, a changed or vanished pinned MCP server entry or
 agent definition) opens one decision per new drift, without options, and is logged in that
 turn; the same drift does not ask again until it has gone and come back.

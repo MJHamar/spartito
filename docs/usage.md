@@ -19,7 +19,7 @@ lists as `#12`. *Project lead* or *lead* is the agent with role `lead` of a proj
 | `spartito project provider <project> <provider>` | the provider of a project's new agents |
 | `spartito project discover <project>` | what the repository defines for coding agents: agent definitions, skills, commands, rules files, MCP servers, task files |
 | `spartito project profile <project>` | the project profile `.orch/project.toml`: show, `lint`, `approve`, `revoke`, `drift` |
-| `spartito project agents <project>` | the agent roster `.orch/agents.toml`: list, `show`, `lint`, `init`, `approve`, `revoke`, `drift` |
+| `spartito project agents <project>` | the agent roster `.orch/agents.toml`: list, `show`, `lint`, `init`, `approve`, `revoke`, `drift`, `rm` |
 | `spartito providers` | which provider CLIs (Claude Code, Codex, OpenCode) this machine can run |
 | `spartito capabilities` | capabilities such as Claude in Chrome: list, `on`/`off`/`inherit` per level, `show` an agent's |
 | `spartito mcp` | MCP servers added in Spartito: list, `show`, `add`, `remove`, `on`/`off`/`inherit` per level |
@@ -78,6 +78,7 @@ spartito project agents init NAME|--all [--yes|-y]
 spartito project agents approve NAME [--yes|-y]
 spartito project agents revoke NAME
 spartito project agents drift NAME [--json]
+spartito project agents rm NAME AGENT
 ```
 
 - `add` registers the git repository containing `PATH` (default: the current directory). The
@@ -198,7 +199,8 @@ spartito project agents drift NAME [--json]
     packaged roles and a profile's `[roles.*]`; its lines say `interim`.
   - `agents show NAME [AGENT]` shows each entry in full: its source and resolved prompt (the
     pinned text of a prompt file, a definition's pin, a Spartito role's file), its grants and
-    defaults, then the approvals before. `--json` shows everything.
+    defaults, then the approvals before (a derived approval says which one it narrows). A
+    waiting proposal is shown with its diff and its entries. `--json` shows everything.
   - `agents lint NAME` checks the file: names (lowercase letters, digits, `-` and `_`;
     `lead`, `orchestrator` and `default` refused), exactly one prompt source per agent, the
     keys and their values, control and invisible characters (only an inline `prompt` may hold
@@ -218,6 +220,23 @@ spartito project agents drift NAME [--json]
   - `agents drift NAME` reports a changed, missing or invalid file and changed or vanished
     pins. A lead's turn checks it cheaply, as for the profile, and opens one decision per new
     drift.
+  - `agents rm NAME AGENT` removes an agent from the approved roster. That only narrows what
+    you approved, so it applies at once, as a **derived approval** (no question asked). The
+    file follows the approval: kept private (an untracked file, or an approval answered
+    `approve, keep private`), Spartito writes it, unless it has changes of its own; committed
+    (a tracked file, or an approval answered `approve and commit`), the approved copy applies
+    until the change is committed, and the command prints the text to commit. Running agents
+    keep what they were created with. Removing the `default` agent is refused. The owner's
+    alone.
+  - A lead changes the roster at the user's request with `propose_project_profile`'s
+    `agents` ([agents.md](agents.md#mcp-tools)). A change that only narrows the approved
+    roster (removing an agent, `skills`, servers from `mcp_servers` or tools from a listed
+    `tools`; setting `lead_only = true`; `mcp_servers = "all"` to a list of servers the
+    approved profile grants) applies at once as a derived approval, with an info event in
+    the lead's log; anything else (an added agent, a new prompt source, a new grant, a
+    changed description, model, provider or `default`) is a proposal with the profile's three
+    options, whose question is the diff (`Widens: … Narrows: … Other: …`). What a narrowing
+    removed comes back only through a new approval.
 
 ### Providers
 
@@ -752,7 +771,14 @@ last):
   of each;
 - **About**: project, who started it, workspace, session, turns, the last run's model and the
   command to take it over in a terminal (`spartito attach`);
-- **Changes**: the commits of its branch and its uncommitted changes (not for Maestro).
+- **Changes**: the commits of its branch and its uncommitted changes (not for Maestro);
+- **Profile** (a project's lead only), read only: the project's profile with its state, pins,
+  drift and a waiting proposal, **Discover**, and the **Agents** block: the agent roster's
+  state and drift, its agents (source, grants, `lead-only`, description), a waiting roster
+  proposal with its diff, and in the state `none` **Create the default roster**, which shows
+  the roster `project agents init` would write and writes and approves it once you confirm.
+  Control and invisible characters in project text are shown as `⟨U+XXXX⟩`, as on the
+  command line.
 
 For Maestro before its first message it holds only **Capabilities**.
 
@@ -794,7 +820,8 @@ never with the page's regular refresh.
 
 **New agent** (**+** in a project's row): task, role, provider, name, model, effort,
 workspace (own worktree, main checkout or another agent's worktree) and *Start after*
-dependencies.
+dependencies. Under an agent roster that applies, the roles are the roster's agents (and
+`lead`), with its `default` chosen; otherwise Spartito's roles, with `worker` chosen.
 
 **Providers.** Every provider choice lists every supported provider: **Default provider** in
 the add-project dialog, **Provider** in the new-agent dialog, **Default provider** in the

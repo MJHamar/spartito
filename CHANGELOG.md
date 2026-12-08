@@ -25,6 +25,18 @@ chosen is in the
   packaged roles it omits and unlisted `.orch/roles/` files cannot be started. Without an
   approved roster nothing changes: the interim roster is the role lookup of before.
 
+- Leads manage the agent roster at the user's request: `propose_project_profile` takes
+  `agents` (`{name: entry, or null to remove}`, `"default"`) instead of `toml`. A change that
+  only narrows the approved roster (removing an agent, `skills`, servers or tools; setting
+  `lead_only`) applies at once as a derived approval, with an info event and no decision; a
+  kept-private roster file is rewritten, a committed one waits for its commit. Anything else
+  is a proposal whose decision shows the diff (`Widens`, `Narrows`, `Other`). `spartito
+  project agents rm NAME AGENT` removes an agent the same way. A profiled lead without an
+  approved roster is told how to propose one. The dashboard's Profile tab shows the roster
+  (its agents, state, drift and a waiting proposal's diff) with a "Create the default roster"
+  button, the new-agent dialog offers the roster's agents, and control and invisible
+  characters in the tab are written out as ⟨U+XXXX⟩.
+
 - The project profile, read-only: a repository can describe its environment in
   `.orch/project.toml` (summary, rules, skills, agent definitions, MCP servers, conventions,
   role mapping, task sources). `spartito project profile NAME` shows its state, `lint` checks

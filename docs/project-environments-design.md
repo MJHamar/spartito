@@ -926,12 +926,12 @@ Open: the owner's questions on the roster (§14).
 
 ## 14. Project agents: the roster
 
-> **Status: phase 9 built** *(see [As built, phase 9](#as-built-phase-9))*: the file
-> `.orch/agents.toml`, its keys, the table `project_rosters`, the states and the interim
-> roster, the four prompt sources, the binding, the grants, `lead_only`, `default`,
-> `list_roles`, `add_project` and the `spartito project agents` commands except `rm`. Still
-> *(proposed)*, phase 10: the `agents` parameter of `propose_project_profile`, narrowing and
-> derived approvals, `project agents rm`, the interim line of the lead's section and the
+> **Status: phases 9 and 10 built** *(see [As built, phase 9](#as-built-phase-9) and
+> [As built, phase 10](#as-built-phase-10))*: the file `.orch/agents.toml`, its keys, the
+> table `project_rosters`, the states and the interim roster, the four prompt sources, the
+> binding, the grants, `lead_only`, `default`, `list_roles`, `add_project`, the `spartito
+> project agents` commands with `rm`, the `agents` parameter of `propose_project_profile`,
+> narrowing and derived approvals, the interim line of the lead's section and the
 > dashboard's Agents block.
 
 ### Why
@@ -1385,7 +1385,7 @@ provider's convention (`Provider.discover`, `project_agents`), and a project's n
 | # | title | scope | size |
 |---|---|---|---|
 | 9 | The roster, applied (built) | `.orch/agents.toml`: parser, checks, canonical hash; `project_rosters`; the states and the interim; the default and the translation of `[roles]`; `builtin`, `definition`, `prompt`, `prompt_file` in `bindings`; the extended binding; `skills`, `tools` and the `mcp_servers` filter in the loadout; `lead_only`; `default` and `role = None`; `list_roles` and the spawn reply; `add_project` writing the default; `project agents list\|show\|lint\|init\|approve\|revoke\|drift`; drift at a lead's turn; cleanup | L |
-| 10 | Leads manage the roster | `agents` on `propose_project_profile`; the diff decision; narrowing and derived approvals; `project agents rm`; the lead section's Agents block and its line for `none`; the dashboard's Agents block, the init button and the spawn dialog; docs | M |
+| 10 | Leads manage the roster (built) | `agents` on `propose_project_profile`; the diff decision; narrowing and derived approvals; `project agents rm`; the lead section's Agents block and its line for `none`; the dashboard's Agents block, the init button and the spawn dialog; docs | M |
 
 Phase 9 alone already fixes the case above: the owner writes the roster and approves it. Phase
 10 lets the lead do it at the user's request.
@@ -1442,6 +1442,48 @@ Deviations and decisions taken while building it:
 - **The answer of a moved agent** follows its binding per provider: a `definition` entry that
   falls back to its `builtin` role on a provider answers with that role's schema there.
 - Codex and OpenCode still skip the project's MCP servers (phase 8), with the note of phase 7.
+
+### As built, phase 10
+
+The parameter, the narrowing and the derived approvals are in `roster.py` (`changed`, `diff`,
+`derived_pins`, `derive`, `root_of`) and `core/roster.py` (`change_roster`, `remove_agent`,
+`proposal_diff`, and the dashboard's `roster_view`, `preview_roster`, `spawn_choices`). The
+tool listing grew by 120 characters: `toml` and `agents` are listed as plain optional types.
+`derived_from` is filled for derived approvals; no column was added.
+
+Deviations and decisions taken while building it:
+
+- **The approval's mode is not stored.** It is read: a file tracked in git is committed; else
+  the answer of the decision that approved the root of the chain of derived approvals
+  (`root_of`) decides (`approve and commit` is committed); else private (an owner's
+  `approve`, `init` or `add_project` of an untracked file). When git cannot tell, nothing is
+  written.
+- **A narrowing is measured against the approval, not the base.** The base is the waiting
+  proposal when one waits, but what may apply at once is only what narrows the approval
+  that counts. A change on top of a widening proposal is therefore a proposal again, and one
+  that drops the widening and narrows the approval applies at once and withdraws the
+  proposal. Without an approval every change is a proposal; its question is the diff
+  against Spartito's default roles.
+- **A derived approval keeps the approval's pins** (`derived_pins`): a definition or prompt
+  file that changed since stays at its approved content, never the content found now.
+- **The private file is written only over the approved file** (or where there is none): a
+  file with changes of its own is left as it is, and the approved copy applies.
+- **The drift a narrowing causes raises no decision**: the derived approval records the
+  file's drift as seen, keeping what the approval before had seen of its pins.
+- **`all` to a list** is a narrowing only when the list is within the servers the approved
+  profile grants; otherwise it is "other". `tools` compares listed names: a change from or to
+  the source's default or a special value (`default`, `none`) is "other".
+- **A change with unknown keys** is always a proposal. Rendering drops comments.
+- **`project agents rm`** refuses what is not a narrowing (such as the `default` agent, which
+  the checks refuse) and a roster without an approval.
+- **The interim line** goes after the project-authored text, as Spartito's own, so the cap
+  never cuts it. Only a lead with a profile that applies gets a section, so a profile-less
+  lead's prompt stays as it was.
+- **The dashboard's init button** first asks for a preview (`POST …/agents/init` without
+  `sha256`) and shows it in a confirmation, then posts the hash shown; a roster that changed
+  meanwhile is refused. `/api/state` carries each project's roster agents for the new-agent
+  dialog (`roster`, null under the interim). The Profile tab writes out control and
+  invisible characters as `⟨U+XXXX⟩`, the profile's grants included.
 
 ### Open questions for the owner
 

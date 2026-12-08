@@ -560,7 +560,8 @@ from which a lead drafts a profile and proposes it (`propose_project_profile`); 
 or reject the proposal as a decision. The commands: [usage.md](usage.md#projects). Agents
 see the state in `list_projects` and the whole profile with `get_project_profile`
 ([agents.md](agents.md#mcp-tools)). The dashboard shows a lead's project profile, its drift
-and a waiting proposal under **Settings & usage → Profile**.
+and a waiting proposal under **Settings & usage → Profile**, and below it the project's
+[agent roster](#agent-roster).
 
 ### Project-bound roles
 
@@ -692,9 +693,26 @@ Under a roster that applies (`approved`, `drift`, `reapprove`):
 - **The binding**: an agent keeps the entry it was created with (prompt source, pinned text,
   grants) for its life, also after the roster changes or is revoked.
 
+**Changing it.** You edit the file and run `spartito project agents approve`, or remove one
+agent with `spartito project agents rm NAME AGENT`. A lead changes it at the user's request
+with `propose_project_profile`'s `agents` ([agents.md](agents.md#mcp-tools)): each entry it
+sends replaces the whole entry, and Spartito writes the file itself (comments are not kept).
+A change that only **narrows** the approved roster applies at once, as a derived approval
+that keeps the approval's pins: removing an agent, `skills`, servers from `mcp_servers`
+(`"all"` to a list only when the list is within the servers the approved profile grants) or
+tools from a listed `tools`, and setting `lead_only = true`. The file then follows the
+approval: kept private, Spartito rewrites it (not when it has changes of its own); committed
+(tracked in git, or approved with `approve and commit`), the approved copy applies until a
+worker commits the new text, and that drift opens no decision. Anything else is a proposal
+you answer as a decision; what a narrowing removed comes back only through a new approval.
+
 The lead's `Project environment` section lists the roster's agents (name, source, grants,
 `prose`, `lead-only`, description) when the roster is not the default one; an approved roster
-that is not the default gives a project without a profile such a section too. Details:
+that is not the default gives a project without a profile such a section too. A profiled
+lead whose project has no roster that applies (the interim roster, or `none`) gets one line
+saying so, and that a roster is proposed with `agents`. The dashboard shows the roster under
+**Settings & usage → Profile** (its agents, state, drift and a waiting proposal's diff), with
+a **Create the default roster** button in the state `none`. Details:
 [the design](project-environments-design.md#14-project-agents-the-roster).
 
 ## Providers and permissions
